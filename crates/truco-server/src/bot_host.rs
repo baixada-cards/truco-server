@@ -12,7 +12,7 @@ use truco_bots::{LlmProviderBot, LlmProviderKind};
 use truco_engine::{Action, Card, Match, MatchState, Player};
 use truco_policy_bot::{ObservedAction, PolicyStore, SolverPolicyBot};
 
-use crate::deal::seeded_rng;
+use crate::deal::{seeded_rng, GameStream};
 use crate::{HostedMatch, ServiceError};
 
 /// Directory holding the solver bot's policy artifacts (`manifest.json` plus
@@ -290,13 +290,15 @@ pub(crate) async fn new_hosted_bot(
 ) -> Result<HostedBot, ServiceError> {
     match bot_kind {
         HostedBotKind::Random => Ok(HostedBot::Random(UniformRandomBot::new(seeded_rng(
-            seed, 0xB07_0001,
+            seed,
+            GameStream::RandomBot,
         )))),
         HostedBotKind::Simple => Ok(HostedBot::Simple(SimpleTrainerBot::new(seeded_rng(
-            seed, 0xB07_0002,
+            seed,
+            GameStream::SimpleBot,
         )))),
         HostedBotKind::Heuristic => Ok(HostedBot::Heuristic(HeuristicBot::new(
-            seeded_rng(seed, 0xB07_0003),
+            seeded_rng(seed, GameStream::HeuristicBot),
             bot_profile,
         ))),
         HostedBotKind::Solver => {

@@ -26,7 +26,9 @@ use crate::bot_host::{
     auto_advance_bot_turns, log_observed_action, solver_policy_store, BotActionOverride,
     HostedBotKind, HostedMatchMode,
 };
-use crate::deal::{other_player, random_hand_start, random_hand_start_with_vira, seeded_rng};
+use crate::deal::{
+    other_player, random_hand_start, random_hand_start_with_vira, seeded_rng, GameStream,
+};
 use crate::notation;
 use crate::session::{
     begin_start, commit_start, load_authorized_hosted_match, load_hosted_match_for_mutation,
@@ -574,7 +576,7 @@ async fn create_seeded_bot_match_response(
                 return Err(ServiceError::SolverBotUnavailable);
             }
         }
-        let mut rng = seeded_rng(seed, 0x5EED_0001);
+        let mut rng = seeded_rng(seed, GameStream::StudyDeal);
         Ok::<_, ServiceError>(build_seeded_hand(&spec, store.as_ref(), &mut rng)?)
     })
     .await??;

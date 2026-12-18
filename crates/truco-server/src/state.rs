@@ -9,7 +9,7 @@ use tokio::sync::{Mutex, RwLock};
 use truco_engine::MatchState;
 
 use crate::bot_host::{new_hosted_bot, BotSession, HostedBotKind, HostedMatchMode};
-use crate::deal::seeded_rng;
+use crate::deal::{seeded_rng, GameStream};
 use crate::{MatchMetadataResponse, ServiceError};
 use truco_bot_core::BotProfile;
 use truco_engine::{EngineError, Player};
@@ -237,7 +237,7 @@ impl HostedMatch {
             request_id: None,
             villain_sampling: None,
             state,
-            deal_rng: seeded_rng(seed, 0xD3A1_C001),
+            deal_rng: seeded_rng(seed, GameStream::Deal),
             mode: HostedMatchMode::HumanOnly,
             owner_subject,
             last_activity_at: Instant::now(),
@@ -276,7 +276,7 @@ impl HostedMatch {
             request_id: None,
             villain_sampling: None,
             state,
-            deal_rng: seeded_rng(seed, 0xD3A1_C001),
+            deal_rng: seeded_rng(seed, GameStream::Deal),
             mode: HostedMatchMode::HumanVsBot(Box::new(BotSession {
                 bot_player,
                 bot,
