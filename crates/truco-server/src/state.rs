@@ -1,11 +1,11 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
 use rand::rngs::StdRng;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use truco_engine::MatchState;
 
 use crate::bot_host::{new_hosted_bot, BotSession, HostedBotKind, HostedMatchMode};
@@ -17,6 +17,7 @@ use truco_engine::{EngineError, Player};
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub(crate) matches: Arc<RwLock<HashMap<String, HostedMatch>>>,
+    pub(crate) start_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     pub(crate) recent_match_creations: Arc<RwLock<HashMap<String, Vec<Instant>>>>,
     pub(crate) session_policy: SessionPolicy,
     pub(crate) dev_routes_enabled: bool,
@@ -32,6 +33,7 @@ impl AppState {
     pub(crate) fn new(session_policy: SessionPolicy) -> Self {
         Self {
             matches: Arc::new(RwLock::new(HashMap::new())),
+            start_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_match_creations: Arc::new(RwLock::new(HashMap::new())),
             session_policy,
             dev_routes_enabled: dev_routes_enabled_from_env(),
@@ -47,6 +49,7 @@ impl AppState {
     pub(crate) fn with_dev_routes_enabled(dev_routes_enabled: bool) -> Self {
         Self {
             matches: Arc::new(RwLock::new(HashMap::new())),
+            start_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_match_creations: Arc::new(RwLock::new(HashMap::new())),
             session_policy: SessionPolicy::from_env(),
             dev_routes_enabled,
@@ -95,6 +98,14 @@ impl SessionPolicy {
     const DEV_CREATE_RATE_LIMIT_MAX: usize = 0;
     const PROD_CREATE_RATE_LIMIT_MAX: usize = 10;
     const EXPIRED_TOMBSTONE_TTL_SECONDS: u64 = 5 * 60;
+
+    pub(crate) fn creation_rate_limit(&self) -> Option<(Duration, usize)> {
+        let window = self
+            .create_rate_limit_window
+            .filter(|window| !window.is_zero())?;
+        let max = self.create_rate_limit_max.filter(|max| *max > 0)?;
+        Some((window, max))
+    }
 
     pub(crate) fn from_env() -> Self {
         let production_defaults = std::env::var("NODE_ENV")
@@ -190,6 +201,10 @@ fn nonzero_u64_from_env(name: &str, default: u64) -> Option<u64> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct HostedMatch {
+    pub(crate) mutation_lock: Arc<Mutex<()>>,
+    pub(crate) revision: u64,
+    pub(crate) request_id: Option<String>,
+    pub(crate) villain_sampling: Option<truco_policy_bot::seed::VillainSampling>,
     pub(crate) state: MatchState,
     pub(crate) deal_rng: StdRng,
     pub(crate) mode: HostedMatchMode,
@@ -206,6 +221,7 @@ pub(crate) struct HostedMatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostedMatchLifecycle {
     Active,
+    Completed { completed_at: Instant },
     Expired { expired_at: Instant },
 }
 
@@ -216,6 +232,10 @@ impl HostedMatch {
         owner_subject: Option<String>,
     ) -> Self {
         Self {
+            mutation_lock: Arc::new(Mutex::new(())),
+            revision: 0,
+            request_id: None,
+            villain_sampling: None,
             state,
             deal_rng: seeded_rng(seed, 0xD3A1_C001),
             mode: HostedMatchMode::HumanOnly,
@@ -227,7 +247,7 @@ impl HostedMatch {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn human_vs_bot(
+    pub(crate) async fn human_vs_bot(
         state: MatchState,
         human_player: Player,
         bot_player: Player,
@@ -247,9 +267,14 @@ impl HostedMatch {
             return Err(ServiceError::Engine(EngineError::InvalidInitialState));
         }
 
-        let bot = new_hosted_bot(bot_kind, bot_profile, bot_model.clone(), seed, bot_api_key)?;
+        let bot =
+            new_hosted_bot(bot_kind, bot_profile, bot_model.clone(), seed, bot_api_key).await?;
 
         Ok(Self {
+            mutation_lock: Arc::new(Mutex::new(())),
+            revision: 0,
+            request_id: None,
+            villain_sampling: None,
             state,
             deal_rng: seeded_rng(seed, 0xD3A1_C001),
             mode: HostedMatchMode::HumanVsBot(Box::new(BotSession {
@@ -268,12 +293,34 @@ impl HostedMatch {
     }
 
     pub(crate) fn touch(&mut self, now: Instant) {
-        self.last_activity_at = now;
-        self.lifecycle = HostedMatchLifecycle::Active;
+        if matches!(self.lifecycle, HostedMatchLifecycle::Active) {
+            self.last_activity_at = now;
+        }
+    }
+
+    pub(crate) fn complete_if_finished(&mut self, now: Instant) {
+        if self.state.winner.is_some() && matches!(self.lifecycle, HostedMatchLifecycle::Active) {
+            self.lifecycle = HostedMatchLifecycle::Completed { completed_at: now };
+            self.drop_bot();
+        }
+    }
+
+    fn drop_bot(&mut self) {
+        let mut metadata = self.metadata();
+        metadata.pending_bot_override = None;
+        self.mode = HostedMatchMode::Retired(Box::new(metadata));
+        self.hand_action_log.clear();
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self.lifecycle, HostedMatchLifecycle::Active) && self.state.winner.is_none()
     }
 
     pub(crate) fn expire(&mut self, now: Instant) {
-        self.lifecycle = HostedMatchLifecycle::Expired { expired_at: now };
+        if !self.is_marked_expired() {
+            self.lifecycle = HostedMatchLifecycle::Expired { expired_at: now };
+            self.drop_bot();
+        }
     }
 
     pub(crate) fn is_expired(&self, now: Instant, session_policy: &SessionPolicy) -> bool {
@@ -281,6 +328,9 @@ impl HostedMatch {
             return true;
         }
 
+        if let HostedMatchLifecycle::Completed { completed_at } = self.lifecycle {
+            return now.saturating_duration_since(completed_at) >= Duration::from_secs(30 * 60);
+        }
         let Some(idle_ttl) = session_policy.idle_ttl else {
             return false;
         };
@@ -298,7 +348,7 @@ impl HostedMatch {
         session_policy: &SessionPolicy,
     ) -> bool {
         match self.lifecycle {
-            HostedMatchLifecycle::Active => false,
+            HostedMatchLifecycle::Active | HostedMatchLifecycle::Completed { .. } => false,
             HostedMatchLifecycle::Expired { expired_at } => {
                 now.saturating_duration_since(expired_at) >= session_policy.expired_tombstone_ttl
             }
@@ -307,6 +357,7 @@ impl HostedMatch {
 
     pub(crate) fn metadata(&self) -> MatchMetadataResponse {
         match &self.mode {
+            HostedMatchMode::Retired(metadata) => *metadata.clone(),
             HostedMatchMode::HumanOnly => MatchMetadataResponse {
                 human_player: 0,
                 bot_player: None,

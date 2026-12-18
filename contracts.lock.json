@@ -2,12 +2,12 @@
   "format": "baixada-server-contract-lock/v1",
   "engine": {
     "repository": "https://github.com/baixada-cards/truco-engine",
-    "revision": "5e67d19a710c8396a44dc51e8fae14f12201a3d4",
+    "revision": "5dc5f0f787b4b2bfa8959ffe0a554031010f6303",
     "packages": ["truco-engine"]
   },
   "bots": {
     "repository": "https://github.com/baixada-cards/truco-bots",
-    "revision": "eb2a1310673bd6dbdb5ebc80ae2c6094d162c84d",
+    "revision": "9f2f005124cbe919fb6b04e15a770977dc48a8a8",
     "packages": ["truco-bot-core", "truco-bots", "truco-policy-bot"]
   }
 }
