@@ -848,10 +848,15 @@ async fn apply_action_stateful(
     headers: HeaderMap,
     Json(action): Json<Action>,
 ) -> Result<Response, ServiceError> {
+    let entered = Instant::now();
     let (mut hosted, _mutation_guard) =
         load_hosted_match_for_mutation(&state, &id, owner_subject_from_headers(&headers)).await?;
-    let mut result = apply_hosted_action(&mut hosted, action).await?;
-    let response = session_or_legacy(&headers, &hosted, || {
+    let loaded = Instant::now();
+    let mut result = apply_hosted_action(&mut hosted, action)?;
+    let applied = Instant::now();
+    auto_advance_bot_turns(&mut hosted).await?;
+    let advanced = Instant::now();
+    let mut response = session_or_legacy(&headers, &hosted, || {
         result.snapshot = public_view_from_state(hosted.state.clone())?;
         Ok(StatelessActionResponse {
             state: hosted.state.clone(),
@@ -859,6 +864,19 @@ async fn apply_action_stateful(
         })
     })?;
     save_hosted_match(&state, &id, hosted).await?;
+    let saved = Instant::now();
+    let ms = |start: Instant, end: Instant| end.duration_since(start).as_secs_f64() * 1000.0;
+    let timing = format!(
+        "rust;dur={:.3}, load;dur={:.3}, rules;dur={:.3}, bot;dur={:.3}, finish;dur={:.3}",
+        ms(entered, saved),
+        ms(entered, loaded),
+        ms(loaded, applied),
+        ms(applied, advanced),
+        ms(advanced, saved),
+    );
+    if let Ok(value) = timing.parse() {
+        response.headers_mut().insert("server-timing", value);
+    }
     Ok(response)
 }
 
@@ -1092,7 +1110,7 @@ fn has_pending_bot_eleven_decision(hosted: &HostedMatch) -> bool {
         })
 }
 
-async fn apply_hosted_action(
+fn apply_hosted_action(
     hosted: &mut HostedMatch,
     action: Action,
 ) -> Result<ActionResult, ServiceError> {
@@ -1109,7 +1127,6 @@ async fn apply_hosted_action(
         log_observed_action(&mut hosted.hand_action_log, &hosted.state, player, &action);
     }
     hosted.state = api_match.export_state();
-    auto_advance_bot_turns(hosted).await?;
     Ok(result)
 }
 

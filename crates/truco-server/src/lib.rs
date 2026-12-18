@@ -172,6 +172,16 @@ mod tests {
         };
         let response = app.oneshot(builder.body(body).unwrap()).await.unwrap();
         let status = response.status();
+        if uri.ends_with("/actions") && status.is_success() {
+            let timing = response.headers()["server-timing"].to_str().unwrap();
+            let mut parts = timing.split(", ");
+            for name in ["rust", "load", "rules", "bot", "finish"] {
+                let (key, duration) = parts.next().unwrap().split_once(";dur=").unwrap();
+                assert_eq!(key, name);
+                assert!(duration.parse::<f64>().unwrap() >= 0.0);
+            }
+            assert!(parts.next().is_none());
+        }
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
     }
