@@ -150,6 +150,129 @@ mod tests {
         (status, json)
     }
 
+    async fn session_snapshot_request(
+        app: axum::Router,
+        method: Method,
+        uri: &str,
+        owner: Option<&str>,
+        payload: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-truco-session-snapshot", "true");
+        if let Some(owner) = owner {
+            builder = builder.header(super::MATCH_OWNER_SUBJECT_HEADER, owner);
+        }
+        let body = if let Some(payload) = payload {
+            builder = builder.header("content-type", "application/json");
+            Body::from(payload.to_string())
+        } else {
+            Body::empty()
+        };
+        let response = app.oneshot(builder.body(body).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn assert_session_snapshot_coherent(value: &Value) {
+        let snapshot: super::routes::MatchSessionSnapshot =
+            serde_json::from_value(value.clone()).unwrap();
+        let game = truco_engine::ApiMatch::from_state(snapshot.state).unwrap();
+        assert_eq!(snapshot.public_view, game.public_view());
+        assert_eq!(
+            snapshot.player_view,
+            game.player_view(snapshot.metadata.human_player).unwrap()
+        );
+        assert_eq!(
+            snapshot.legal_actions,
+            game.legal_actions_for_current_player().unwrap_or_default()
+        );
+    }
+
+    #[tokio::test]
+    async fn combined_session_load_and_opt_in_mutations_return_human_view() {
+        let state = AppState::with_session_policy(SessionPolicy::for_tests(None, None, None, None));
+        let app = app(state);
+        let mut request = start_request("player", "one");
+        request["start_hand"] = json!(false);
+        request["human_player"] = json!(1);
+        request["starting_dealer"] = json!(0);
+        let (status, created) =
+            json_request(app.clone(), Method::POST, "/bot-matches", request).await;
+        assert_eq!(status, StatusCode::OK);
+        let id = created["match_id"].as_str().unwrap();
+        let session_path = format!("/matches/{id}/session");
+        let (status, initial) =
+            empty_request_with_owner_subject(app.clone(), Method::GET, &session_path, "player")
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(initial["metadata"]["human_player"], 1);
+        assert_eq!(initial["legal_actions"], json!([]));
+        assert_session_snapshot_coherent(&initial);
+
+        let (status, started) = session_snapshot_request(
+            app.clone(),
+            Method::POST,
+            &format!("/matches/{id}/start-hand/random"),
+            Some("player"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_session_snapshot_coherent(&started);
+        assert_eq!(started["player_view"]["player"], 1);
+        assert_eq!(started["public_view"]["current_player"], 1);
+        let (status, refreshed) =
+            empty_request_with_owner_subject(app.clone(), Method::GET, &session_path, "player")
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(refreshed, started);
+
+        let (status, bot_turns) = session_snapshot_request(
+            app.clone(),
+            Method::POST,
+            &format!("/matches/{id}/bot-turns"),
+            Some("player"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bot_turns, started);
+        let (status, applied) = session_snapshot_request(
+            app.clone(),
+            Method::POST,
+            &format!("/matches/{id}/actions"),
+            Some("player"),
+            Some(json!({"type":"concede_hand"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_session_snapshot_coherent(&applied);
+        assert_eq!(applied["legal_actions"], json!([]));
+        assert_ne!(applied["state"], started["state"]);
+        let (status, resumed) = session_snapshot_request(
+            app.clone(),
+            Method::POST,
+            &format!("/matches/{id}/resume"),
+            Some("player"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resumed, applied);
+        let (status, legacy) = empty_request_with_owner_subject(
+            app,
+            Method::POST,
+            &format!("/matches/{id}/resume"),
+            "player",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(legacy, applied["public_view"]);
+    }
+
     #[tokio::test]
     async fn stateful_routes_create_store_and_mutate_match() {
         let app = app(AppState::default());
@@ -865,6 +988,206 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_match_is_removed_after_tombstone_retention() {
+        let state = AppState::with_session_policy(SessionPolicy::for_tests(
+            Some(Duration::from_secs(60)),
+            None,
+            None,
+            None,
+        ));
+        let app = app(state.clone());
+        let (status, created) = json_request(
+            app.clone(),
+            Method::POST,
+            "/matches",
+            json!({ "starting_dealer": 1, "score": { "0": 0, "1": 0 } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let created: CreateMatchResponse = serde_json::from_value(created).unwrap();
+        let path = format!("/matches/{}/public-view", created.match_id);
+
+        {
+            let mut matches = state.matches.write().await;
+            let hosted = matches.get_mut(&created.match_id).unwrap();
+            hosted.last_activity_at = Instant::now() - Duration::from_secs(61);
+        }
+        let (status, body) = empty_request(app.clone(), Method::GET, &path).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(body["code"], json!("MATCH_EXPIRED"));
+
+        {
+            let mut matches = state.matches.write().await;
+            let hosted = matches.get_mut(&created.match_id).unwrap();
+            hosted.lifecycle = super::state::HostedMatchLifecycle::Expired {
+                expired_at: Instant::now() - state.session_policy.expired_tombstone_ttl,
+            };
+        }
+        let (status, body) = empty_request(app, Method::GET, &path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], json!("MATCH_NOT_FOUND"));
+        assert!(!state.matches.read().await.contains_key(&created.match_id));
+    }
+
+    #[tokio::test]
+    async fn mutation_waits_for_same_match_but_does_not_block_other_matches() {
+        use super::session::{load_hosted_match_for_mutation, save_hosted_match};
+
+        let state = AppState::with_session_policy(SessionPolicy::for_tests(None, None, None, None));
+        let app = app(state.clone());
+        let config = json!({ "starting_dealer": 1, "score": { "0": 0, "1": 0 } });
+        let (status, created) =
+            json_request(app.clone(), Method::POST, "/matches", config.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let first: CreateMatchResponse = serde_json::from_value(created).unwrap();
+        let (status, created) = json_request(app.clone(), Method::POST, "/matches", config).await;
+        assert_eq!(status, StatusCode::OK);
+        let second: CreateMatchResponse = serde_json::from_value(created).unwrap();
+
+        // Simulate a mutation awaiting a bot turn before it saves its new hand.
+        let (mut hosted, mutation_guard) =
+            load_hosted_match_for_mutation(&state, &first.match_id, None)
+                .await
+                .unwrap();
+        let mut game = truco_engine::ApiMatch::from_state(hosted.state.clone()).unwrap();
+        game.start_hand(serde_json::from_value(sample_hand_start_value()).unwrap())
+            .unwrap();
+        hosted.state = game.export_state();
+
+        let action_path = format!("/matches/{}/actions", first.match_id);
+        let queued_action = session_snapshot_request(
+            app.clone(),
+            Method::POST,
+            &action_path,
+            None,
+            Some(json!({ "type": "play_face_up", "card_id": "p0c0" })),
+        );
+        tokio::pin!(queued_action);
+        tokio::select! {
+            biased;
+            result = &mut queued_action => panic!("mutation completed before its predecessor: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+
+        let queued_second_action = session_snapshot_request(
+            app.clone(),
+            Method::POST,
+            &action_path,
+            None,
+            Some(json!({ "type": "play_face_up", "card_id": "p1c0" })),
+        );
+        tokio::pin!(queued_second_action);
+        tokio::select! {
+            biased;
+            result = &mut queued_second_action => panic!("second mutation completed before its predecessors: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        // A different tab reloading during the pending mutations can still
+        // read the last committed turn as one coherent snapshot.
+        let (status, before) = empty_request(
+            app.clone(),
+            Method::GET,
+            &format!("/matches/{}/session", first.match_id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_session_snapshot_coherent(&before);
+        assert_eq!(before["state"], serde_json::to_value(&first.state).unwrap());
+
+        let another_path = format!("/matches/{}/start-hand/random", second.match_id);
+        let (status, _) = tokio::select! {
+            biased;
+            result = empty_request(app.clone(), Method::POST, &another_path) => result,
+            _ = std::future::ready(()) => panic!("unrelated match was blocked"),
+        };
+        assert_eq!(status, StatusCode::OK);
+
+        save_hosted_match(&state, &first.match_id, hosted)
+            .await
+            .unwrap();
+        drop(mutation_guard);
+        let ((status, applied), (second_status, second_applied)) =
+            tokio::join!(queued_action, queued_second_action);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second_status, StatusCode::OK);
+        assert_session_snapshot_coherent(&applied);
+        assert_session_snapshot_coherent(&second_applied);
+        assert_eq!(applied["public_view"]["current_player"], 1);
+        assert_ne!(applied["state"], second_applied["state"]);
+        let (status, saved) = empty_request(
+            app,
+            Method::GET,
+            &format!("/matches/{}/session", first.match_id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved, second_applied);
+    }
+
+    #[tokio::test]
+    async fn delayed_mutation_cannot_restore_expired_or_removed_match() {
+        use super::{
+            session::{load_hosted_match_for_mutation, save_hosted_match},
+            state::HostedMatchLifecycle,
+            ServiceError,
+        };
+
+        let idle_ttl = Duration::from_secs(60);
+        let state = AppState::with_session_policy(SessionPolicy::for_tests(
+            Some(idle_ttl),
+            None,
+            None,
+            None,
+        ));
+        let app = app(state.clone());
+        let (status, created) = json_request(
+            app.clone(),
+            Method::POST,
+            "/matches",
+            json!({ "starting_dealer": 1, "score": { "0": 0, "1": 0 } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let created: CreateMatchResponse = serde_json::from_value(created).unwrap();
+        let (hosted, _mutation_guard) =
+            load_hosted_match_for_mutation(&state, &created.match_id, None)
+                .await
+                .unwrap();
+        let path = format!("/matches/{}/public-view", created.match_id);
+        state
+            .matches
+            .write()
+            .await
+            .get_mut(&created.match_id)
+            .unwrap()
+            .last_activity_at = Instant::now() - idle_ttl;
+
+        let (status, _) = empty_request(app.clone(), Method::GET, &path).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert!(matches!(
+            save_hosted_match(&state, &created.match_id, hosted.clone()).await,
+            Err(ServiceError::MatchExpired)
+        ));
+
+        state
+            .matches
+            .write()
+            .await
+            .get_mut(&created.match_id)
+            .unwrap()
+            .lifecycle = HostedMatchLifecycle::Expired {
+            expired_at: Instant::now() - state.session_policy.expired_tombstone_ttl,
+        };
+        let (status, _) = empty_request(app, Method::GET, &path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(matches!(
+            save_hosted_match(&state, &created.match_id, hosted).await,
+            Err(ServiceError::MatchNotFound)
+        ));
+        assert!(!state.matches.read().await.contains_key(&created.match_id));
+    }
+
+    #[tokio::test]
     async fn active_match_limit_blocks_new_matches_until_an_old_one_expires() {
         let state = AppState::with_session_policy(SessionPolicy::for_tests(
             Some(Duration::from_secs(60)),
@@ -974,6 +1297,553 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(body["code"], json!("RATE_LIMITED"));
+    }
+
+    #[tokio::test]
+    async fn creating_match_removes_stale_creation_history_for_other_browsers() {
+        let window = Duration::from_secs(60);
+        let state = AppState::with_session_policy(SessionPolicy::for_tests(
+            None,
+            None,
+            Some(window),
+            Some(1),
+        ));
+        let app = app(state.clone());
+        let old = Instant::now() - window;
+        let recent = Instant::now();
+        {
+            let mut histories = state.recent_match_creations.write().await;
+            histories.insert("old-browser".into(), vec![old]);
+            histories.insert("recent-browser".into(), vec![old, recent]);
+        }
+
+        let create = |subject: &str| {
+            json!({
+                "starting_dealer": 1,
+                "score": { "0": 0, "1": 0 },
+                "human_player": 0,
+                "owner_subject": subject,
+                "seed": 23
+            })
+        };
+        let (status, _) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            create("new-browser"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        {
+            let histories = state.recent_match_creations.read().await;
+            assert!(!histories.contains_key("old-browser"));
+            assert_eq!(histories["recent-browser"], vec![recent]);
+            assert_eq!(histories["new-browser"].len(), 1);
+        }
+        let (status, body) =
+            json_request(app, Method::POST, "/bot-matches", create("recent-browser")).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["code"], json!("RATE_LIMITED"));
+    }
+
+    #[tokio::test]
+    async fn disabled_creation_rate_limit_retains_no_creation_history() {
+        let state = AppState::with_session_policy(SessionPolicy::for_tests(
+            None,
+            None,
+            Some(Duration::from_secs(60)),
+            None,
+        ));
+        let app = app(state.clone());
+        for _ in 0..2 {
+            let (status, _) = json_request(
+                app.clone(),
+                Method::POST,
+                "/bot-matches",
+                json!({
+                    "starting_dealer": 1,
+                    "score": { "0": 0, "1": 0 },
+                    "human_player": 0,
+                    "owner_subject": "browser-a"
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert!(state.recent_match_creations.read().await.is_empty());
+    }
+
+    fn start_request(owner: &str, request_id: &str) -> Value {
+        json!({ "starting_dealer": 1, "score": { "0": 0, "1": 0 }, "owner_subject": owner,
+            "request_id": request_id, "start_hand": true, "human_player": 0,
+            "bot_kind": "random", "seed": 42 })
+    }
+
+    #[tokio::test]
+    async fn six_finished_games_release_active_slots_and_keep_results() {
+        use super::{bot_host::HostedMatchMode, state::HostedMatchLifecycle};
+        let state = AppState::with_session_policy(SessionPolicy::for_tests(
+            Some(Duration::from_secs(1800)),
+            Some(5),
+            Some(Duration::from_secs(300)),
+            Some(10),
+        ));
+        let app = app(state.clone());
+        let mut winners = std::collections::HashSet::new();
+        let mut last_id = String::new();
+        for index in 0..6 {
+            let mut request = start_request("player", &format!("game-{index}"));
+            request["score"] = json!({ "0": 10, "1": 10 });
+            request["human_player"] = json!(index % 2);
+            request["seed"] = json!(index + 1);
+            let (status, created) =
+                json_request(app.clone(), Method::POST, "/bot-matches", request).await;
+            assert_eq!(status, StatusCode::OK, "start {index}: {created}");
+            last_id = created["match_id"].as_str().unwrap().to_owned();
+            let mut current = created["state"].clone();
+            for _ in 0..100 {
+                let exported =
+                    serde_json::from_value::<truco_engine::MatchState>(current.clone()).unwrap();
+                if let Some(winner) = exported.winner {
+                    winners.insert(winner);
+                    break;
+                }
+                let game = truco_engine::ApiMatch::from_state(exported).unwrap();
+                let (status, body) = if game.public_view().hand_in_progress {
+                    let actions = game.legal_actions_for_current_player().unwrap();
+                    let action = actions.first().unwrap();
+                    json_request_with_owner_subject(
+                        app.clone(),
+                        Method::POST,
+                        &format!("/matches/{last_id}/actions"),
+                        "player",
+                        serde_json::to_value(action).unwrap(),
+                    )
+                    .await
+                } else {
+                    empty_request_with_owner_subject(
+                        app.clone(),
+                        Method::POST,
+                        &format!("/matches/{last_id}/start-hand/random"),
+                        "player",
+                    )
+                    .await
+                };
+                assert_eq!(status, StatusCode::OK, "game {index}: {body}");
+                current = body["state"].clone();
+            }
+            let matches = state.matches.read().await;
+            let hosted = &matches[&last_id];
+            assert!(hosted.state.winner.is_some());
+            assert!(matches!(
+                hosted.lifecycle,
+                HostedMatchLifecycle::Completed { .. }
+            ));
+            assert!(matches!(hosted.mode, HostedMatchMode::Retired(_)));
+        }
+        assert_eq!(winners.len(), 2);
+        let path = format!("/matches/{last_id}/public-view");
+        {
+            let mut matches = state.matches.write().await;
+            let hosted = matches.get_mut(&last_id).unwrap();
+            hosted.lifecycle = HostedMatchLifecycle::Completed {
+                completed_at: Instant::now() - Duration::from_secs(1700),
+            };
+        }
+        let (status, _) =
+            empty_request_with_owner_subject(app.clone(), Method::GET, &path, "player").await;
+        assert_eq!(status, StatusCode::OK);
+        let resume = format!("/matches/{last_id}/resume");
+        let (status, _) =
+            empty_request_with_owner_subject(app.clone(), Method::POST, &resume, "player").await;
+        assert_eq!(status, StatusCode::OK);
+        {
+            let mut matches = state.matches.write().await;
+            let hosted = matches.get_mut(&last_id).unwrap();
+            assert!(
+                matches!(hosted.lifecycle, HostedMatchLifecycle::Completed { completed_at } if Instant::now().saturating_duration_since(completed_at) >= Duration::from_secs(1700))
+            );
+            hosted.lifecycle = HostedMatchLifecycle::Completed {
+                completed_at: Instant::now() - Duration::from_secs(1800),
+            };
+        }
+        let (status, body) =
+            empty_request_with_owner_subject(app, Method::GET, &path, "player").await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(body["code"], "MATCH_EXPIRED");
+    }
+
+    #[tokio::test]
+    async fn replacement_at_capacity_is_atomic_and_retries_are_idempotent() {
+        let state = AppState::with_session_policy(SessionPolicy::for_tests(
+            None,
+            Some(1),
+            Some(Duration::from_secs(300)),
+            Some(2),
+        ));
+        let app = app(state.clone());
+        let (status, original) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            start_request("player", "first"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(original["public_view"]["hand"].is_object());
+        let original_id = original["match_id"].as_str().unwrap();
+        let (status, other) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            start_request("other", "first"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(other["match_id"], original["match_id"]);
+        let (status, capacity) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            start_request("player", "next"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(capacity["code"], "SESSION_LIMIT_REACHED");
+        assert_eq!(capacity["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(capacity["matches"][0]["match_id"], original["match_id"]);
+        assert_eq!(capacity["matches"][0]["bot_kind"], "random");
+        assert_eq!(
+            capacity["matches"][0]["score"],
+            original["public_view"]["score"]
+        );
+        assert_eq!(capacity["matches"][0]["human_player"], 0);
+        assert!(capacity["matches"][0]["idle_seconds"].is_u64());
+
+        let mut replacement = start_request("player", "next");
+        replacement["replace_match_id"] = other["match_id"].clone();
+        let (status, _) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            replacement.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        replacement["replace_match_id"] = original["match_id"].clone();
+        replacement["starting_dealer"] = json!(2);
+        let (status, _) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            replacement.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, old_state) = empty_request_with_owner_subject(
+            app.clone(),
+            Method::GET,
+            &format!("/matches/{original_id}"),
+            "player",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(old_state, original["state"]);
+        assert_eq!(state.recent_match_creations.read().await["player"].len(), 1);
+
+        replacement["starting_dealer"] = json!(1);
+        let (status, successor) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            replacement.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(successor["match_id"], original["match_id"]);
+        assert!(successor["public_view"]["hand"].is_object());
+        let (status, retry) =
+            json_request(app.clone(), Method::POST, "/bot-matches", replacement).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(retry, successor);
+        let (status, _) = empty_request_with_owner_subject(
+            app.clone(),
+            Method::GET,
+            &format!("/matches/{original_id}"),
+            "player",
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(state.recent_match_creations.read().await["player"].len(), 2);
+        let (status, rate_limited) = json_request(
+            app,
+            Method::POST,
+            "/bot-matches",
+            start_request("player", "third"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(rate_limited["code"], "RATE_LIMITED");
+        assert!((1..=300).contains(&rate_limited["retry_after_seconds"].as_u64().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn five_unfinished_games_include_the_gap_between_hands() {
+        let state =
+            AppState::with_session_policy(SessionPolicy::for_tests(None, Some(5), None, None));
+        let app = app(state);
+        let mut ids = Vec::new();
+        for index in 0..5 {
+            let (status, created) = json_request(
+                app.clone(),
+                Method::POST,
+                "/bot-matches",
+                start_request("player", &format!("active-{index}")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            ids.push(created["match_id"].as_str().unwrap().to_owned());
+        }
+        let (status, finished_hand) = json_request_with_owner_subject(
+            app.clone(),
+            Method::POST,
+            &format!("/matches/{}/actions", ids[0]),
+            "player",
+            json!({"type":"concede_hand"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            finished_hand["result"]["snapshot"]["hand_in_progress"],
+            false
+        );
+        assert!(finished_hand["result"]["snapshot"]["winner"].is_null());
+        let (status, capacity) = json_request(
+            app,
+            Method::POST,
+            "/bot-matches",
+            start_request("player", "sixth"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(capacity["matches"].as_array().unwrap().len(), 5);
+        assert!(capacity["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|summary| summary["match_id"] == ids[0]));
+    }
+
+    #[tokio::test]
+    async fn seeded_replacement_shares_reservation_retry_and_atomic_publication() {
+        let state = AppState::with_session_policy(SessionPolicy::for_tests(
+            None,
+            Some(1),
+            Some(Duration::from_secs(300)),
+            Some(2),
+        ));
+        let app = app(state.clone());
+        let (status, original) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            start_request("player", "regular"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = original["match_id"].as_str().unwrap();
+        let mut seeded = json!({
+            "score": { "0": 10, "1": 10 }, "dealer": 0, "vira_rank": "J", "human_player": 0,
+            "hero_hand": [2, 5], "villain_hand": [3, 1, 8], "bot_kind": "heuristic",
+            "owner_subject":"player", "request_id":"seeded", "replace_match_id":id
+        });
+        let (status, _) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches/seeded",
+            seeded.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, old_state) = empty_request_with_owner_subject(
+            app.clone(),
+            Method::GET,
+            &format!("/matches/{id}"),
+            "player",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(old_state, original["state"]);
+        assert_eq!(state.recent_match_creations.read().await["player"].len(), 1);
+        seeded["hero_hand"] = json!([2, 5, 12]);
+        seeded["history"] = json!([
+            { "seat": 1, "kind": "play_face_up", "class": 3 },
+            { "seat": 0, "kind": "raise", "to": 3 },
+            { "seat": 1, "kind": "accept_raise" }
+        ]);
+        let (status, successor) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches/seeded",
+            seeded.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{successor}");
+        assert_eq!(successor["villain_sampling"], "pinned");
+        assert_eq!(successor["public_view"]["current_player"], 0);
+        let (status, replay) =
+            json_request(app.clone(), Method::POST, "/bot-matches/seeded", seeded).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(successor, replay);
+        let (status, _) =
+            empty_request_with_owner_subject(app, Method::GET, &format!("/matches/{id}"), "player")
+                .await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(state.recent_match_creations.read().await["player"].len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_resume_and_accepted_moves_renew_idle_activity() {
+        let state = AppState::with_session_policy(SessionPolicy::for_tests(
+            Some(Duration::from_secs(60)),
+            None,
+            None,
+            None,
+        ));
+        let app = app(state.clone());
+        let (status, created) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            start_request("player", "one"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = created["match_id"].as_str().unwrap();
+        let old = Instant::now() - Duration::from_secs(30);
+        state
+            .matches
+            .write()
+            .await
+            .get_mut(id)
+            .unwrap()
+            .last_activity_at = old;
+        let (status, _) = empty_request_with_owner_subject(
+            app.clone(),
+            Method::GET,
+            &format!("/matches/{id}/meta"),
+            "player",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(state.matches.read().await[id].last_activity_at, old);
+        let (status, _) = json_request_with_owner_subject(
+            app.clone(),
+            Method::POST,
+            &format!("/matches/{id}/actions"),
+            "player",
+            json!({"type":"play_face_up", "card_id":"not-in-hand"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(state.matches.read().await[id].last_activity_at, old);
+        let (status, _) = empty_request_with_owner_subject(
+            app.clone(),
+            Method::POST,
+            &format!("/matches/{id}/resume"),
+            "player",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state.matches.read().await[id].last_activity_at > old);
+        state
+            .matches
+            .write()
+            .await
+            .get_mut(id)
+            .unwrap()
+            .last_activity_at = old;
+        let current = state.matches.read().await[id].state.clone();
+        let game = truco_engine::ApiMatch::from_state(current).unwrap();
+        let action = game.legal_actions_for_current_player().unwrap()[0].clone();
+        let (status, _) = json_request_with_owner_subject(
+            app,
+            Method::POST,
+            &format!("/matches/{id}/actions"),
+            "player",
+            serde_json::to_value(action).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state.matches.read().await[id].last_activity_at > old);
+    }
+
+    #[tokio::test]
+    async fn replacement_rechecks_predecessor_and_start_reservation_blocks_only_same_owner() {
+        use super::session::{begin_start, commit_start, StartAttempt};
+        use super::ServiceError;
+        let state =
+            AppState::with_session_policy(SessionPolicy::for_tests(None, Some(1), None, None));
+        let app = app(state.clone());
+        let (status, created) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            start_request("player", "one"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = created["match_id"].as_str().unwrap();
+        let StartAttempt::Proceed(permit) =
+            begin_start(&state, Some("player"), Some("two"), Some(id))
+                .await
+                .unwrap()
+        else {
+            panic!("initial replacement replayed");
+        };
+        let queued = begin_start(&state, Some("player"), Some("three"), Some(id));
+        tokio::pin!(queued);
+        tokio::select! { biased; _ = &mut queued => panic!("same owner bypassed reservation"), _ = std::future::ready(()) => {} }
+        let (status, _) = json_request(
+            app.clone(),
+            Method::POST,
+            "/bot-matches",
+            start_request("other", "three"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let current = state.matches.read().await[id].state.clone();
+        let action = truco_engine::ApiMatch::from_state(current)
+            .unwrap()
+            .legal_actions_for_current_player()
+            .unwrap()[0]
+            .clone();
+        let (status, _) = json_request_with_owner_subject(
+            app,
+            Method::POST,
+            &format!("/matches/{id}/actions"),
+            "player",
+            serde_json::to_value(action).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let successor = super::HostedMatch::human_only(
+            truco_engine::ApiMatch::new(MatchConfig {
+                starting_dealer: 1,
+                score: Score { zero: 0, one: 0 },
+            })
+            .unwrap()
+            .export_state(),
+            None,
+            Some("player".into()),
+        );
+        assert!(matches!(
+            commit_start(&state, "unpublished", successor, permit).await,
+            Err(ServiceError::MatchChanged)
+        ));
+        assert!(!state.matches.read().await.contains_key("unpublished"));
+        assert!(state.matches.read().await[id].is_active());
+        assert!(matches!(queued.await.unwrap(), StartAttempt::Proceed(_)));
     }
 
     #[tokio::test]
@@ -1397,9 +2267,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn solver_bot_without_policy_artifacts_is_unavailable() {
-        // The solver store is a process-wide OnceLock read from
+    #[tokio::test]
+    async fn solver_bot_without_policy_artifacts_is_unavailable() {
+        // The solver store is process-wide and read from
         // SOLVER_POLICY_DIR; when the variable is absent, creating a
         // solver-bot match must fail with the dedicated, frontend-visible
         // error rather than a generic 500.
@@ -1418,7 +2288,8 @@ mod tests {
             Some(7),
             None,
             None,
-        );
+        )
+        .await;
         assert!(matches!(
             result,
             Err(super::ServiceError::SolverBotUnavailable)
@@ -1454,6 +2325,7 @@ mod tests {
             None,
             None,
         )
+        .await
         .expect("hosted bot match should initialize");
 
         {
@@ -1784,6 +2656,7 @@ mod tests {
             None,
             None,
         )
+        .await
         .expect("hosted bot match should initialize");
 
         {

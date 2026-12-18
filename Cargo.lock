@@ -1179,7 +1179,7 @@ dependencies = [
 [[package]]
 name = "truco-bot-core"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-bots?rev=eb2a1310673bd6dbdb5ebc80ae2c6094d162c84d#eb2a1310673bd6dbdb5ebc80ae2c6094d162c84d"
+source = "git+https://github.com/baixada-cards/truco-bots?rev=9f2f005124cbe919fb6b04e15a770977dc48a8a8#9f2f005124cbe919fb6b04e15a770977dc48a8a8"
 dependencies = [
  "rand 0.8.7",
  "serde",
@@ -1192,7 +1192,7 @@ dependencies = [
 [[package]]
 name = "truco-bots"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-bots?rev=eb2a1310673bd6dbdb5ebc80ae2c6094d162c84d#eb2a1310673bd6dbdb5ebc80ae2c6094d162c84d"
+source = "git+https://github.com/baixada-cards/truco-bots?rev=9f2f005124cbe919fb6b04e15a770977dc48a8a8#9f2f005124cbe919fb6b04e15a770977dc48a8a8"
 dependencies = [
  "rand 0.8.7",
  "reqwest",
@@ -1200,6 +1200,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror",
+ "tokio",
  "truco-bot-core",
  "truco-engine",
 ]
@@ -1207,7 +1208,7 @@ dependencies = [
 [[package]]
 name = "truco-engine"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-engine?rev=5e67d19a710c8396a44dc51e8fae14f12201a3d4#5e67d19a710c8396a44dc51e8fae14f12201a3d4"
+source = "git+https://github.com/baixada-cards/truco-engine?rev=5dc5f0f787b4b2bfa8959ffe0a554031010f6303#5dc5f0f787b4b2bfa8959ffe0a554031010f6303"
 dependencies = [
  "rand 0.8.7",
  "rayon",
@@ -1220,7 +1221,7 @@ dependencies = [
 [[package]]
 name = "truco-policy-bot"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-bots?rev=eb2a1310673bd6dbdb5ebc80ae2c6094d162c84d#eb2a1310673bd6dbdb5ebc80ae2c6094d162c84d"
+source = "git+https://github.com/baixada-cards/truco-bots?rev=9f2f005124cbe919fb6b04e15a770977dc48a8a8#9f2f005124cbe919fb6b04e15a770977dc48a8a8"
 dependencies = [
  "rand 0.8.7",
  "rayon",
@@ -1235,7 +1236,7 @@ dependencies = [
 [[package]]
 name = "truco-policy-format"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-solver?rev=903587d3d6279c66418cee50790ff049dcced793#903587d3d6279c66418cee50790ff049dcced793"
+source = "git+https://github.com/baixada-cards/truco-solver?rev=e78d0c82d49738005336f7e1f493340e2fae25b9#e78d0c82d49738005336f7e1f493340e2fae25b9"
 dependencies = [
  "ahash",
  "memmap2",

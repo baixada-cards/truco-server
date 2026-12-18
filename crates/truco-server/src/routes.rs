@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -24,11 +26,14 @@ use crate::bot_host::{
     auto_advance_bot_turns, log_observed_action, solver_policy_store, BotActionOverride,
     HostedBotKind, HostedMatchMode,
 };
-use crate::deal::{other_player, random_hand_start, random_hand_start_with_vira, seeded_rng};
+use crate::deal::{
+    other_player, random_hand_start, random_hand_start_with_vira, seeded_rng, GameStream,
+};
 use crate::notation;
 use crate::session::{
-    load_authorized_hosted_match, owner_subject_from_headers, save_hosted_match,
-    save_new_hosted_match,
+    begin_start, commit_start, load_authorized_hosted_match, load_hosted_match_for_mutation,
+    owner_subject_from_headers, resume_hosted_match, save_hosted_match, save_new_hosted_match,
+    StartAttempt,
 };
 use crate::state::{AppState, HostedMatch};
 use truco_bot_core::BotProfile;
@@ -64,6 +69,12 @@ pub struct CreateBotMatchRequest {
     pub seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_subject: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub start_hand: bool,
+    #[serde(default)]
+    pub replace_match_id: Option<String>,
 }
 
 /// A study-lab position to host as a live match: the seed spec (score, dealer,
@@ -85,6 +96,10 @@ pub struct CreateSeededBotMatchRequest {
     pub seed: Option<u64>,
     #[serde(default)]
     pub owner_subject: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub replace_match_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +143,60 @@ pub struct MatchMetadataResponse {
     pub last_bot_decision: Option<BotDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_bot_override: Option<BotActionOverride>,
+}
+
+/// Views of the same committed match state, suitable for a single session load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchSessionSnapshot {
+    pub metadata: MatchMetadataResponse,
+    pub state: MatchState,
+    pub public_view: MatchSnapshot,
+    pub player_view: PlayerMatchView,
+    pub legal_actions: Vec<Action>,
+}
+
+fn wants_session_snapshot(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-truco-session-snapshot")
+        .is_some_and(|value| value == "true")
+}
+
+fn match_session_snapshot(hosted: &HostedMatch) -> Result<MatchSessionSnapshot, ServiceError> {
+    let game = ApiMatch::from_state(hosted.state.clone())?;
+    let mut metadata = hosted.metadata();
+    let public_view = game.public_view();
+    if public_view.winner.is_some() {
+        // Saving a final move retires the bot and clears any pending override.
+        metadata.pending_bot_override = None;
+    }
+    let legal_actions = match game.legal_actions_for_current_player() {
+        Ok(actions) => actions,
+        Err(
+            EngineError::NoActiveHand
+            | EngineError::HandAlreadyDecided
+            | EngineError::MatchAlreadyDecided,
+        ) => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(MatchSessionSnapshot {
+        state: hosted.state.clone(),
+        public_view,
+        player_view: game.player_view(metadata.human_player)?,
+        metadata,
+        legal_actions,
+    })
+}
+
+fn session_or_legacy<T: Serialize>(
+    headers: &HeaderMap,
+    hosted: &HostedMatch,
+    legacy: impl FnOnce() -> Result<T, ServiceError>,
+) -> Result<Response, ServiceError> {
+    if wants_session_snapshot(headers) {
+        Ok(Json(match_session_snapshot(hosted)?).into_response())
+    } else {
+        Ok(Json(legacy()?).into_response())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -186,6 +255,15 @@ pub struct ErrorResponse {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CapacityMatch {
+    pub match_id: String,
+    pub score: Score,
+    pub human_player: Player,
+    pub bot_kind: Option<HostedBotKind>,
+    pub idle_seconds: u64,
+}
+
 #[derive(Debug, Error)]
 pub enum ServiceError {
     #[error("{0}")]
@@ -205,11 +283,17 @@ pub enum ServiceError {
     #[error("match is owned by another browser")]
     MatchForbidden,
     #[error("too many active matches for this browser")]
-    SessionLimitReached,
+    SessionLimitReached { matches: Vec<CapacityMatch> },
     #[error("too many matches created recently for this browser")]
-    SessionCreateRateLimited,
+    SessionCreateRateLimited { retry_after_seconds: u64 },
+    #[error("match changed while preparing replacement")]
+    MatchChanged,
+    #[error("invalid start request identity")]
+    InvalidStartRequest,
     #[error("not found")]
     DevRouteDisabled,
+    #[error("blocking work failed")]
+    BlockingTask(#[from] tokio::task::JoinError),
     #[error("solver policy artifacts are not configured on this service")]
     SolverBotUnavailable,
     #[error("{0}")]
@@ -284,6 +368,10 @@ impl IntoResponse for ServiceError {
                 )
                     .into_response()
             }
+            Self::BlockingTask(error) => {
+                eprintln!("truco blocking work failed: {error}");
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { code: "WORKER_ERROR".to_string(), message: "blocking work failed".to_string() })).into_response()
+            }
             Self::SolverBotUnavailable => (
                 StatusCode::CONFLICT,
                 Json(ErrorResponse {
@@ -325,22 +413,16 @@ impl IntoResponse for ServiceError {
                 }),
             )
                 .into_response(),
-            Self::SessionLimitReached => (
+            Self::SessionLimitReached { matches } => (
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(ErrorResponse {
-                    code: "SESSION_LIMIT_REACHED".to_string(),
-                    message: "too many active matches for this browser".to_string(),
-                }),
-            )
-                .into_response(),
-            Self::SessionCreateRateLimited => (
+                Json(json!({ "code": "SESSION_LIMIT_REACHED", "message": "too many active matches for this browser", "matches": matches })),
+            ).into_response(),
+            Self::SessionCreateRateLimited { retry_after_seconds } => (
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(ErrorResponse {
-                    code: "RATE_LIMITED".to_string(),
-                    message: "too many matches created recently for this browser".to_string(),
-                }),
-            )
-                .into_response(),
+                Json(json!({ "code": "RATE_LIMITED", "message": "too many matches created recently for this browser", "retry_after_seconds": retry_after_seconds })),
+            ).into_response(),
+            Self::MatchChanged => (StatusCode::CONFLICT, Json(ErrorResponse { code: "MATCH_CHANGED".to_string(), message: "match changed while preparing replacement".to_string() })).into_response(),
+            Self::InvalidStartRequest => (StatusCode::BAD_REQUEST, Json(ErrorResponse { code: "INVALID_START_REQUEST".to_string(), message: "invalid start request identity".to_string() })).into_response(),
             Self::DevRouteDisabled => (
                 StatusCode::NOT_FOUND,
                 Json(ErrorResponse {
@@ -374,6 +456,8 @@ pub fn app(state: AppState) -> Router {
             get(get_match_state).put(replace_match_state),
         )
         .route("/matches/:id/meta", get(get_match_metadata))
+        .route("/matches/:id/session", get(get_match_session))
+        .route("/matches/:id/resume", post(resume_match))
         .route("/matches/:id/from-spec", put(replace_match_from_spec))
         .route("/matches/:id/start-hand", post(start_hand_stateful))
         .route(
@@ -414,8 +498,11 @@ async fn create_bot_match(
     State(state): State<AppState>,
     Json(config): Json<CreateBotMatchRequest>,
 ) -> Result<Json<CreateBotMatchResponse>, ServiceError> {
-    let response = create_bot_match_response(&state, config).await?;
-    Ok(Json(response))
+    let started = Instant::now();
+    let bot_kind = config.bot_kind;
+    let response = create_bot_match_response(&state, config).await;
+    log_start_outcome(started, bot_kind, &response);
+    Ok(Json(response?))
 }
 
 /// Create a match seeded from a study-lab position: deal the specified hero
@@ -426,18 +513,74 @@ async fn create_seeded_bot_match(
     State(state): State<AppState>,
     Json(config): Json<CreateSeededBotMatchRequest>,
 ) -> Result<Json<CreateSeededBotMatchResponse>, ServiceError> {
-    let store = solver_policy_store();
-    if config.bot_kind == HostedBotKind::Solver {
-        let store = store.as_ref().ok_or(ServiceError::SolverBotUnavailable)?;
-        if !store_covers_spec(store, &config.spec) {
-            return Err(ServiceError::SolverBotUnavailable);
+    let started = Instant::now();
+    let bot_kind = config.bot_kind;
+    let response = create_seeded_bot_match_response(&state, config).await;
+    log_start_outcome(started, bot_kind, &response);
+    Ok(Json(response?))
+}
+
+fn log_start_outcome<T>(
+    started: Instant,
+    bot_kind: HostedBotKind,
+    result: &Result<T, ServiceError>,
+) {
+    let outcome = match result {
+        Ok(_) => "ok",
+        Err(ServiceError::SessionLimitReached { .. }) => "SESSION_LIMIT_REACHED",
+        Err(ServiceError::SessionCreateRateLimited { .. }) => "RATE_LIMITED",
+        Err(ServiceError::MatchChanged) => "MATCH_CHANGED",
+        Err(ServiceError::MatchForbidden) => "MATCH_FORBIDDEN",
+        Err(ServiceError::MatchExpired) => "MATCH_EXPIRED",
+        Err(ServiceError::MatchNotFound) => "MATCH_NOT_FOUND",
+        Err(ServiceError::InvalidStartRequest) => "INVALID_START_REQUEST",
+        Err(ServiceError::BotProvider(_)) => "BOT_PROVIDER_ERROR",
+        Err(_) => "failed",
+    };
+    eprintln!(
+        "truco_session event=start bot_kind={bot_kind:?} outcome={outcome} latency_ms={}",
+        started.elapsed().as_millis()
+    );
+}
+
+async fn create_seeded_bot_match_response(
+    state: &AppState,
+    config: CreateSeededBotMatchRequest,
+) -> Result<CreateSeededBotMatchResponse, ServiceError> {
+    let permit = match begin_start(
+        state,
+        config.owner_subject.as_deref(),
+        config.request_id.as_deref(),
+        config.replace_match_id.as_deref(),
+    )
+    .await?
+    {
+        StartAttempt::Replay { match_id, hosted } => {
+            return seeded_create_response(match_id, &hosted)
         }
-    }
-
-    let mut rng = seeded_rng(config.seed, 0x5EED_0001);
-    let seeded = build_seeded_hand(&config.spec, store.as_ref(), &mut rng)?;
-
+        StartAttempt::Proceed(permit) => permit,
+    };
+    eprintln!(
+        "truco_session event=expensive_start_attempt bot_kind={:?}",
+        config.bot_kind
+    );
+    let store = solver_policy_store().await;
     let human_player = config.spec.human_player;
+    let spec = config.spec;
+    let bot_kind = config.bot_kind;
+    let seed = config.seed;
+    let seeded = tokio::task::spawn_blocking(move || {
+        if bot_kind == HostedBotKind::Solver {
+            let store = store.as_ref().ok_or(ServiceError::SolverBotUnavailable)?;
+            if !store_covers_spec(store, &spec) {
+                return Err(ServiceError::SolverBotUnavailable);
+            }
+        }
+        let mut rng = seeded_rng(seed, GameStream::StudyDeal);
+        Ok::<_, ServiceError>(build_seeded_hand(&spec, store.as_ref(), &mut rng)?)
+    })
+    .await??;
+
     let bot_player = other_player(human_player);
     let mut hosted = HostedMatch::human_vs_bot(
         seeded.state,
@@ -449,26 +592,39 @@ async fn create_seeded_bot_match(
         config.seed,
         config.owner_subject,
         config.api_key,
-    )?;
+    )
+    .await?;
     hosted.hand_action_log = seeded.log;
+    hosted.villain_sampling = Some(seeded.sampling);
     // If the analyzed node has the bot to act, it moves before the human sees
     // the table — same contract as a normal start-hand.
     auto_advance_bot_turns(&mut hosted).await?;
 
     let match_id = state.allocate_match_id();
-    let match_state = hosted.state.clone();
-    let public_view = public_view_from_state(match_state.clone())?;
-    save_new_hosted_match(&state, &match_id, hosted).await?;
+    let response = seeded_create_response(match_id.clone(), &hosted)?;
+    commit_start(state, &match_id, hosted, permit).await?;
+    Ok(response)
+}
 
-    Ok(Json(CreateSeededBotMatchResponse {
+fn seeded_create_response(
+    match_id: String,
+    hosted: &HostedMatch,
+) -> Result<CreateSeededBotMatchResponse, ServiceError> {
+    let metadata = hosted.metadata();
+    let villain_sampling = hosted
+        .villain_sampling
+        .ok_or(ServiceError::InvalidStartRequest)?;
+    Ok(CreateSeededBotMatchResponse {
         match_id,
-        human_player,
-        bot_player,
-        bot_kind: config.bot_kind,
-        state: match_state,
-        public_view,
-        villain_sampling: seeded.sampling,
-    }))
+        human_player: metadata.human_player,
+        bot_player: metadata
+            .bot_player
+            .ok_or(ServiceError::InvalidStartRequest)?,
+        bot_kind: metadata.bot_kind.ok_or(ServiceError::InvalidStartRequest)?,
+        state: hosted.state.clone(),
+        public_view: public_view_from_state(hosted.state.clone())?,
+        villain_sampling,
+    })
 }
 
 async fn create_match_from_state(
@@ -500,6 +656,27 @@ async fn get_match_state(
     Ok(Json(stored.state))
 }
 
+async fn get_match_session(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<MatchSessionSnapshot>, ServiceError> {
+    let hosted =
+        load_authorized_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
+    Ok(Json(match_session_snapshot(&hosted)?))
+}
+
+async fn resume_match(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ServiceError> {
+    let hosted = resume_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
+    session_or_legacy(&headers, &hosted, || {
+        public_view_from_state(hosted.state.clone())
+    })
+}
+
 async fn get_match_metadata(
     Path(id): Path<String>,
     State(state): State<AppState>,
@@ -517,7 +694,7 @@ async fn list_llm_providers() -> Json<Vec<LlmProviderCatalog>> {
 /// Whether the solver opponent can be offered: policy artifacts loaded and how
 /// many profiles they cover. The frontend gates the launcher option on this.
 async fn solver_bot_status() -> Json<serde_json::Value> {
-    let store = crate::bot_host::solver_policy_store();
+    let store = crate::bot_host::solver_policy_store().await;
     Json(json!({
         "enabled": store.is_some(),
         "profiles": store.map(|s| s.profile_count()).unwrap_or(0),
@@ -531,15 +708,15 @@ async fn replace_match_from_spec(
     Json(spec): Json<ExplorationMatchSpec>,
 ) -> Result<Json<StateMutationResponse>, ServiceError> {
     require_dev_routes_enabled(&state)?;
-    let mut hosted =
-        load_authorized_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
+    let (mut hosted, _mutation_guard) =
+        load_hosted_match_for_mutation(&state, &id, owner_subject_from_headers(&headers)).await?;
     hosted.state = resolve_match_spec(&spec)?;
     // A wholesale state replacement invalidates the observed-action log; the
     // solver bot falls back to the heuristic for the remainder of this hand.
     hosted.hand_action_log.clear();
     auto_advance_bot_turns(&mut hosted).await?;
-    let response = replace_match_state_response(&hosted)?;
-    save_hosted_match(&state, &id, hosted).await;
+    let response = state_mutation_response(&hosted)?;
+    save_hosted_match(&state, &id, hosted).await?;
     Ok(Json(response))
 }
 
@@ -563,13 +740,13 @@ async fn replace_match_state(
     Json(match_state): Json<MatchState>,
 ) -> Result<Json<StateMutationResponse>, ServiceError> {
     require_dev_routes_enabled(&state)?;
-    let mut hosted =
-        load_authorized_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
+    let (mut hosted, _mutation_guard) =
+        load_hosted_match_for_mutation(&state, &id, owner_subject_from_headers(&headers)).await?;
     hosted.state = match_state;
     hosted.hand_action_log.clear();
     auto_advance_bot_turns(&mut hosted).await?;
-    let response = replace_match_state_response(&hosted)?;
-    save_hosted_match(&state, &id, hosted).await;
+    let response = state_mutation_response(&hosted)?;
+    save_hosted_match(&state, &id, hosted).await?;
     Ok(Json(response))
 }
 
@@ -580,10 +757,11 @@ async fn start_hand_stateful(
     Json(hand): Json<HandStart>,
 ) -> Result<Json<StateMutationResponse>, ServiceError> {
     require_dev_routes_enabled(&state)?;
-    let mut hosted =
-        load_authorized_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
-    let response = start_hand_response(&mut hosted, hand, StartHandOptions::default()).await?;
-    save_hosted_match(&state, &id, hosted).await;
+    let (mut hosted, _mutation_guard) =
+        load_hosted_match_for_mutation(&state, &id, owner_subject_from_headers(&headers)).await?;
+    start_hosted_hand(&mut hosted, hand, StartHandOptions::default()).await?;
+    let response = state_mutation_response(&hosted)?;
+    save_hosted_match(&state, &id, hosted).await?;
     Ok(Json(response))
 }
 
@@ -592,20 +770,20 @@ async fn start_hand_random_stateful(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Option<Json<StartRandomHandBody>>,
-) -> Result<Json<StateMutationResponse>, ServiceError> {
+) -> Result<Response, ServiceError> {
     let body = body.map(|Json(body)| body).unwrap_or_default();
     if body.vira_rank.is_some() {
         // Forcing the vira is a dev affordance (it biases the deal); prod
         // clients cannot use it.
         require_dev_routes_enabled(&state)?;
     }
-    let mut hosted =
-        load_authorized_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
+    let (mut hosted, _mutation_guard) =
+        load_hosted_match_for_mutation(&state, &id, owner_subject_from_headers(&headers)).await?;
     let hand = match body.vira_rank {
         Some(rank) => random_hand_start_with_vira(&mut hosted.deal_rng, rank),
         None => random_hand_start(&mut hosted.deal_rng),
     };
-    let response = start_hand_response(
+    start_hosted_hand(
         &mut hosted,
         hand,
         StartHandOptions {
@@ -613,25 +791,22 @@ async fn start_hand_random_stateful(
         },
     )
     .await?;
-    save_hosted_match(&state, &id, hosted).await;
-    Ok(Json(response))
+    let response = session_or_legacy(&headers, &hosted, || state_mutation_response(&hosted))?;
+    save_hosted_match(&state, &id, hosted).await?;
+    Ok(response)
 }
 
 async fn advance_bot_turns_stateful(
     Path(id): Path<String>,
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<StateMutationResponse>, ServiceError> {
-    let mut hosted =
-        load_authorized_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
+) -> Result<Response, ServiceError> {
+    let (mut hosted, _mutation_guard) =
+        load_hosted_match_for_mutation(&state, &id, owner_subject_from_headers(&headers)).await?;
     auto_advance_bot_turns(&mut hosted).await?;
-    let public_view = public_view_from_state(hosted.state.clone())?;
-    let response = StateMutationResponse {
-        state: hosted.state.clone(),
-        public_view,
-    };
-    save_hosted_match(&state, &id, hosted).await;
-    Ok(Json(response))
+    let response = session_or_legacy(&headers, &hosted, || state_mutation_response(&hosted))?;
+    save_hosted_match(&state, &id, hosted).await?;
+    Ok(response)
 }
 
 async fn get_public_view(
@@ -672,12 +847,19 @@ async fn apply_action_stateful(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(action): Json<Action>,
-) -> Result<Json<StatelessActionResponse>, ServiceError> {
-    let mut hosted =
-        load_authorized_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
-    let response = apply_action_response(&mut hosted, action).await?;
-    save_hosted_match(&state, &id, hosted).await;
-    Ok(Json(response))
+) -> Result<Response, ServiceError> {
+    let (mut hosted, _mutation_guard) =
+        load_hosted_match_for_mutation(&state, &id, owner_subject_from_headers(&headers)).await?;
+    let mut result = apply_hosted_action(&mut hosted, action).await?;
+    let response = session_or_legacy(&headers, &hosted, || {
+        result.snapshot = public_view_from_state(hosted.state.clone())?;
+        Ok(StatelessActionResponse {
+            state: hosted.state.clone(),
+            result,
+        })
+    })?;
+    save_hosted_match(&state, &id, hosted).await?;
+    Ok(response)
 }
 
 async fn set_bot_override(
@@ -687,16 +869,16 @@ async fn set_bot_override(
     Json(body): Json<BotOverrideBody>,
 ) -> Result<Json<BotOverrideResponse>, ServiceError> {
     require_dev_routes_enabled(&state)?;
-    let mut hosted =
-        load_authorized_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
+    let (mut hosted, _mutation_guard) =
+        load_hosted_match_for_mutation(&state, &id, owner_subject_from_headers(&headers)).await?;
     let pending_override = match &mut hosted.mode {
         HostedMatchMode::HumanVsBot(session) => {
             session.next_action_override = body.action;
             session.next_action_override.clone()
         }
-        HostedMatchMode::HumanOnly => None,
+        HostedMatchMode::HumanOnly | HostedMatchMode::Retired(_) => None,
     };
-    save_hosted_match(&state, &id, hosted).await;
+    save_hosted_match(&state, &id, hosted).await?;
     Ok(Json(BotOverrideResponse {
         ok: true,
         pending_override,
@@ -773,36 +955,69 @@ async fn create_bot_match_response(
     state: &AppState,
     config: CreateBotMatchRequest,
 ) -> Result<CreateBotMatchResponse, ServiceError> {
+    let permit = match begin_start(
+        state,
+        config.owner_subject.as_deref(),
+        config.request_id.as_deref(),
+        config.replace_match_id.as_deref(),
+    )
+    .await?
+    {
+        StartAttempt::Replay { match_id, hosted } => return bot_create_response(match_id, &hosted),
+        StartAttempt::Proceed(permit) => permit,
+    };
+    eprintln!(
+        "truco_session event=expensive_start_attempt bot_kind={:?}",
+        config.bot_kind
+    );
     let match_id = state.allocate_match_id();
     let api_match = ApiMatch::new(MatchConfig {
         starting_dealer: config.starting_dealer,
         score: config.score,
     })?;
-    let public_view = api_match.public_view();
-    let match_state = api_match.export_state();
     let bot_player = other_player(config.human_player);
-    let hosted = HostedMatch::human_vs_bot(
-        match_state.clone(),
+    let mut hosted = HostedMatch::human_vs_bot(
+        api_match.export_state(),
         config.human_player,
         bot_player,
         config.bot_kind,
         config.bot_profile,
-        config.bot_model.clone(),
+        config.bot_model,
         config.seed,
-        config.owner_subject.clone(),
-        config.api_key.clone(),
-    )?;
-    save_new_hosted_match(state, &match_id, hosted).await?;
+        config.owner_subject,
+        config.api_key,
+    )
+    .await?;
+    if config.start_hand || config.replace_match_id.is_some() {
+        let hand = random_hand_start(&mut hosted.deal_rng);
+        start_hosted_hand(&mut hosted, hand, StartHandOptions::default()).await?;
+    }
+    let response = bot_create_response(match_id.clone(), &hosted)?;
+    commit_start(state, &match_id, hosted, permit).await?;
+    Ok(response)
+}
 
+fn bot_create_response(
+    match_id: String,
+    hosted: &HostedMatch,
+) -> Result<CreateBotMatchResponse, ServiceError> {
+    if hosted.villain_sampling.is_some() {
+        return Err(ServiceError::InvalidStartRequest);
+    }
+    let metadata = hosted.metadata();
     Ok(CreateBotMatchResponse {
         match_id,
-        human_player: config.human_player,
-        bot_player,
-        bot_kind: config.bot_kind,
-        bot_profile: config.bot_profile,
-        bot_model: config.bot_model,
-        state: match_state,
-        public_view,
+        human_player: metadata.human_player,
+        bot_player: metadata
+            .bot_player
+            .ok_or(ServiceError::InvalidStartRequest)?,
+        bot_kind: metadata.bot_kind.ok_or(ServiceError::InvalidStartRequest)?,
+        bot_profile: metadata
+            .bot_profile
+            .ok_or(ServiceError::InvalidStartRequest)?,
+        bot_model: metadata.bot_model,
+        state: hosted.state.clone(),
+        public_view: public_view_from_state(hosted.state.clone())?,
     })
 }
 
@@ -846,11 +1061,11 @@ fn legal_actions_from_state(match_state: MatchState) -> Result<Vec<Action>, Serv
     Ok(api_match.legal_actions_for_current_player()?)
 }
 
-async fn start_hand_response(
+async fn start_hosted_hand(
     hosted: &mut HostedMatch,
     hand: HandStart,
     options: StartHandOptions,
-) -> Result<StateMutationResponse, ServiceError> {
+) -> Result<(), ServiceError> {
     let mut api_match = ApiMatch::from_state(hosted.state.clone())?;
     api_match.start_hand(hand)?;
     hosted.state = api_match.export_state();
@@ -858,16 +1073,12 @@ async fn start_hand_response(
     if !options.defer_bot_eleven || !has_pending_bot_eleven_decision(hosted) {
         auto_advance_bot_turns(hosted).await?;
     }
-    let public_view = public_view_from_state(hosted.state.clone())?;
-    Ok(StateMutationResponse {
-        state: hosted.state.clone(),
-        public_view,
-    })
+    Ok(())
 }
 
 fn has_pending_bot_eleven_decision(hosted: &HostedMatch) -> bool {
     let bot_player = match &hosted.mode {
-        HostedMatchMode::HumanOnly => return false,
+        HostedMatchMode::HumanOnly | HostedMatchMode::Retired(_) => return false,
         HostedMatchMode::HumanVsBot(session) => session.bot_player,
     };
 
@@ -881,17 +1092,17 @@ fn has_pending_bot_eleven_decision(hosted: &HostedMatch) -> bool {
         })
 }
 
-async fn apply_action_response(
+async fn apply_hosted_action(
     hosted: &mut HostedMatch,
     action: Action,
-) -> Result<StatelessActionResponse, ServiceError> {
+) -> Result<ActionResult, ServiceError> {
     let acting_player = hosted
         .state
         .current_hand
         .as_ref()
         .and_then(|hand| hand.state.next_player);
     let mut api_match = ApiMatch::from_state(hosted.state.clone())?;
-    let mut result = api_match.apply_action_for_current_player(&action)?;
+    let result = api_match.apply_action_for_current_player(&action)?;
     if let Some(player) = acting_player {
         // hosted.state is still the pre-action state here, so the played
         // card can be resolved for the solver bridge's observed-action log.
@@ -899,11 +1110,7 @@ async fn apply_action_response(
     }
     hosted.state = api_match.export_state();
     auto_advance_bot_turns(hosted).await?;
-    result.snapshot = public_view_from_state(hosted.state.clone())?;
-    Ok(StatelessActionResponse {
-        state: hosted.state.clone(),
-        result,
-    })
+    Ok(result)
 }
 
 fn start_hand_response_stateless(
@@ -926,9 +1133,7 @@ fn apply_action_response_stateless(
     Ok(StatelessActionResponse { state, result })
 }
 
-fn replace_match_state_response(
-    hosted: &HostedMatch,
-) -> Result<StateMutationResponse, ServiceError> {
+fn state_mutation_response(hosted: &HostedMatch) -> Result<StateMutationResponse, ServiceError> {
     let api_match = ApiMatch::from_state(hosted.state.clone())?;
     let public_view = api_match.public_view();
     let state = api_match.export_state();
@@ -969,5 +1174,116 @@ mod error_response_tests {
         .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(code, "BOT_PROVIDER_ERROR");
+    }
+
+    #[tokio::test]
+    async fn failed_opening_bot_turn_releases_replacement_reservation() {
+        use super::{
+            begin_start, create_bot_match_response, random_hand_start, start_hosted_hand, ApiMatch,
+            AppState, HostedBotKind, HostedMatch, HostedMatchMode, MatchConfig, Score,
+            StartAttempt, StartHandOptions,
+        };
+        use crate::{bot_host::HostedBot, SessionPolicy};
+        use serde_json::json;
+        use truco_bot_core::BotProfile;
+        use truco_bots::{LlmProviderBot, LlmProviderKind, ProviderConfig, ReqwestTransport};
+
+        let state =
+            AppState::with_session_policy(SessionPolicy::for_tests(None, Some(1), None, None));
+        let original = create_bot_match_response(
+            &state,
+            serde_json::from_value(json!({
+                "starting_dealer": 1, "score": { "0": 0, "1": 0 },
+                "owner_subject": "player", "bot_kind": "random", "start_hand": true,
+                "request_id": "first"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let StartAttempt::Proceed(permit) = begin_start(
+            &state,
+            Some("player"),
+            Some("replacement"),
+            Some(&original.match_id),
+        )
+        .await
+        .unwrap() else {
+            panic!("replacement replayed before publication");
+        };
+
+        // The proposed successor's opening provider turn receives a local
+        // mock failure. No external provider or credentials are involved.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/chat",
+                    axum::routing::post(|| async { StatusCode::BAD_GATEWAY }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let provider = LlmProviderBot::from_config(
+            ReqwestTransport::new(),
+            ProviderConfig {
+                kind: LlmProviderKind::OpenAi,
+                model: "mock-model".into(),
+                api_key: "mock-key".into(),
+                chat_url: format!("http://{address}/chat"),
+                models_url: format!("http://{address}/models"),
+            },
+            Some(1),
+        )
+        .unwrap();
+        let mut successor = HostedMatch::human_vs_bot(
+            ApiMatch::new(MatchConfig {
+                starting_dealer: 0,
+                score: Score { zero: 0, one: 0 },
+            })
+            .unwrap()
+            .export_state(),
+            0,
+            1,
+            HostedBotKind::Random,
+            BotProfile::default(),
+            None,
+            Some(1),
+            Some("player".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let HostedMatchMode::HumanVsBot(session) = &mut successor.mode else {
+            panic!("expected bot session");
+        };
+        session.bot = HostedBot::OpenAi(provider);
+        let hand = random_hand_start(&mut successor.deal_rng);
+        let result = start_hosted_hand(&mut successor, hand, StartHandOptions::default()).await;
+        upstream.abort();
+        assert!(matches!(
+            result,
+            Err(ServiceError::BotProvider(LlmProviderError::Transport(_)))
+        ));
+        drop(permit);
+        assert_eq!(state.matches.read().await.len(), 1);
+        assert_eq!(
+            state.matches.read().await[&original.match_id].state,
+            original.state
+        );
+        assert!(matches!(
+            begin_start(
+                &state,
+                Some("player"),
+                Some("replacement"),
+                Some(&original.match_id)
+            )
+            .await
+            .unwrap(),
+            StartAttempt::Proceed(_)
+        ));
     }
 }

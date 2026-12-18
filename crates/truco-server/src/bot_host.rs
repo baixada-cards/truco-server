@@ -1,5 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
+use tokio::sync::{oneshot, Mutex};
+
 use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
 use truco_bot_core::{
@@ -10,7 +12,7 @@ use truco_bots::{LlmProviderBot, LlmProviderKind};
 use truco_engine::{Action, Card, Match, MatchState, Player};
 use truco_policy_bot::{ObservedAction, PolicyStore, SolverPolicyBot};
 
-use crate::deal::seeded_rng;
+use crate::deal::{seeded_rng, GameStream};
 use crate::{HostedMatch, ServiceError};
 
 /// Directory holding the solver bot's policy artifacts (`manifest.json` plus
@@ -18,28 +20,88 @@ use crate::{HostedMatch, ServiceError};
 /// is unavailable and match creation with it fails cleanly.
 pub const SOLVER_POLICY_DIR_ENV: &str = "SOLVER_POLICY_DIR";
 
-/// The policy store is process-wide: mmap-ed profiles are immutable and shared
-/// by every hosted match. Loaded once, on first use.
-pub(crate) fn solver_policy_store() -> Option<Arc<PolicyStore>> {
-    static STORE: OnceLock<Option<Arc<PolicyStore>>> = OnceLock::new();
+/// Share one in-flight blocking load across callers. Only successful loads are
+/// cached; a later request can recover after a failed load. The background
+/// attempt keeps running even if a request waiting on the result is cancelled.
+struct PolicyCache {
+    state: Arc<Mutex<PolicyLoadState>>,
+}
+
+enum PolicyLoadState {
+    Empty,
+    Loading(Vec<oneshot::Sender<Option<Arc<PolicyStore>>>>),
+    Ready(Arc<PolicyStore>),
+}
+
+impl PolicyCache {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(PolicyLoadState::Empty)),
+        }
+    }
+
+    async fn load(
+        &self,
+        load: impl FnOnce() -> Option<PolicyStore> + Send + 'static,
+    ) -> Option<Arc<PolicyStore>> {
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut state = self.state.lock().await;
+            match &mut *state {
+                PolicyLoadState::Ready(store) => return Some(store.clone()),
+                PolicyLoadState::Loading(waiters) => waiters.push(sender),
+                PolicyLoadState::Empty => {
+                    *state = PolicyLoadState::Loading(vec![sender]);
+                    let state = self.state.clone();
+                    tokio::spawn(async move {
+                        let result = match tokio::task::spawn_blocking(load).await {
+                            Ok(result) => result.map(Arc::new),
+                            Err(error) => {
+                                eprintln!("solver bot: policy load task failed: {error}");
+                                None
+                            }
+                        };
+                        let next = result.as_ref().map_or(PolicyLoadState::Empty, |store| {
+                            PolicyLoadState::Ready(store.clone())
+                        });
+                        let PolicyLoadState::Loading(waiters) =
+                            std::mem::replace(&mut *state.lock().await, next)
+                        else {
+                            unreachable!("only the active loader replaces its state");
+                        };
+                        for waiter in waiters {
+                            let _ = waiter.send(result.clone());
+                        }
+                    });
+                }
+            }
+        }
+        receiver.await.ok().flatten()
+    }
+}
+
+/// Process-wide mmap-ed profiles are immutable and shared by hosted matches.
+pub(crate) async fn solver_policy_store() -> Option<Arc<PolicyStore>> {
+    static STORE: OnceLock<PolicyCache> = OnceLock::new();
+    let dir = std::env::var(SOLVER_POLICY_DIR_ENV).ok()?;
     STORE
-        .get_or_init(|| {
-            let dir = std::env::var(SOLVER_POLICY_DIR_ENV).ok()?;
-            match PolicyStore::load(std::path::Path::new(&dir)) {
+        .get_or_init(PolicyCache::new)
+        .load(
+            move || match PolicyStore::load(std::path::Path::new(&dir)) {
                 Ok(store) => {
                     eprintln!(
                         "solver bot: loaded {} policy profiles from {dir}",
                         store.profile_count()
                     );
-                    Some(Arc::new(store))
+                    Some(store)
                 }
                 Err(error) => {
                     eprintln!("solver bot: failed to load policy dir {dir}: {error}");
                     None
                 }
-            }
-        })
-        .clone()
+            },
+        )
+        .await
 }
 
 /// Resolve the concrete card behind a play action before it leaves the hand,
@@ -121,6 +183,7 @@ impl BotActionOverride {
 pub(crate) enum HostedMatchMode {
     HumanOnly,
     HumanVsBot(Box<BotSession>),
+    Retired(Box<crate::MatchMetadataResponse>),
 }
 
 #[derive(Debug, Clone)]
@@ -184,7 +247,17 @@ impl HostedBot {
             Self::Heuristic(bot) => Ok(choose_decision_for_match(bot, game, player)?),
             Self::Solver(bot) => {
                 let turn = turn_for_match(game, player)?;
-                Ok(bot.choose_decision(&turn, hand_log)?)
+                let hand_log = hand_log.to_vec();
+                // Reading mmap-ed policy entries can fault pages in from the
+                // mount, so keep that work off the async worker too.
+                let mut next_bot = bot.clone();
+                let (next_bot, decision) = tokio::task::spawn_blocking(move || {
+                    let decision = next_bot.choose_decision(&turn, &hand_log)?;
+                    Ok::<_, truco_bot_core::BotError>((next_bot, decision))
+                })
+                .await??;
+                *bot = next_bot;
+                Ok(decision)
             }
             Self::OpenAi(bot) => Ok(bot.choose_decision(game, player).await?),
             Self::Anthropic(bot) => Ok(bot.choose_decision(game, player).await?),
@@ -208,7 +281,7 @@ fn new_llm_bot(
     Ok(bot)
 }
 
-pub(crate) fn new_hosted_bot(
+pub(crate) async fn new_hosted_bot(
     bot_kind: HostedBotKind,
     bot_profile: BotProfile,
     bot_model: Option<String>,
@@ -217,17 +290,21 @@ pub(crate) fn new_hosted_bot(
 ) -> Result<HostedBot, ServiceError> {
     match bot_kind {
         HostedBotKind::Random => Ok(HostedBot::Random(UniformRandomBot::new(seeded_rng(
-            seed, 0xB07_0001,
+            seed,
+            GameStream::RandomBot,
         )))),
         HostedBotKind::Simple => Ok(HostedBot::Simple(SimpleTrainerBot::new(seeded_rng(
-            seed, 0xB07_0002,
+            seed,
+            GameStream::SimpleBot,
         )))),
         HostedBotKind::Heuristic => Ok(HostedBot::Heuristic(HeuristicBot::new(
-            seeded_rng(seed, 0xB07_0003),
+            seeded_rng(seed, GameStream::HeuristicBot),
             bot_profile,
         ))),
         HostedBotKind::Solver => {
-            let store = solver_policy_store().ok_or(ServiceError::SolverBotUnavailable)?;
+            let store = solver_policy_store()
+                .await
+                .ok_or(ServiceError::SolverBotUnavailable)?;
             Ok(HostedBot::Solver(Box::new(SolverPolicyBot::new(
                 store, seed,
             ))))
@@ -256,7 +333,7 @@ pub(crate) fn new_hosted_bot(
 pub(crate) async fn auto_advance_bot_turns(hosted: &mut HostedMatch) -> Result<(), ServiceError> {
     loop {
         let bot_player = match &hosted.mode {
-            HostedMatchMode::HumanOnly => return Ok(()),
+            HostedMatchMode::HumanOnly | HostedMatchMode::Retired(_) => return Ok(()),
             HostedMatchMode::HumanVsBot(session) => session.bot_player,
         };
 
@@ -277,7 +354,7 @@ pub(crate) async fn auto_advance_bot_turns(hosted: &mut HostedMatch) -> Result<(
         let hand_log = hosted.hand_action_log.clone();
 
         let decision = match &mut hosted.mode {
-            HostedMatchMode::HumanOnly => return Ok(()),
+            HostedMatchMode::HumanOnly | HostedMatchMode::Retired(_) => return Ok(()),
             HostedMatchMode::HumanVsBot(session) => {
                 if let Some(override_action) = session.next_action_override.clone() {
                     let forced_action = game
@@ -325,5 +402,73 @@ pub(crate) async fn auto_advance_bot_turns(hosted: &mut HostedMatch) -> Result<(
         );
         game.apply_action_for_current_player(&decision.action)?;
         hosted.state = game.export_state();
+    }
+}
+
+#[cfg(test)]
+mod policy_cache_tests {
+    use super::{PolicyCache, PolicyStore};
+    use std::{
+        fs,
+        sync::{mpsc, Arc},
+    };
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn cold_load_failure_recovers_and_concurrent_callers_share_one_loader() {
+        let dir = std::env::temp_dir().join(format!(
+            "truco-server-policy-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let cache = Arc::new(PolicyCache::new());
+        let first_dir = dir.clone();
+        assert!(cache
+            .load(move || PolicyStore::load(&first_dir).ok())
+            .await
+            .is_none());
+
+        // A real store load can now succeed after the manifest becomes
+        // available. Hold it on the blocking worker while another caller joins.
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{"format":"truco-policy-bot/v1","profiles":[]}"#,
+        )
+        .unwrap();
+        let (started, waiting) = oneshot::channel();
+        let (release, gate) = mpsc::channel();
+        let first_cache = cache.clone();
+        let first_dir = dir.clone();
+        let first = tokio::spawn(async move {
+            first_cache
+                .load(move || {
+                    started.send(()).unwrap();
+                    gate.recv().unwrap();
+                    PolicyStore::load(&first_dir).ok()
+                })
+                .await
+        });
+        waiting.await.unwrap();
+        let joined = cache.load(|| panic!("concurrent request started a second policy load"));
+        tokio::pin!(joined);
+        tokio::select! {
+            biased;
+            result = &mut joined => panic!("load completed before release: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        // Cancelling the original requester must not cancel the loader or
+        // start another load for the remaining request.
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        let recovered = joined.await.unwrap();
+        assert_eq!(recovered.profile_count(), 0);
+        let cached = cache
+            .load(|| panic!("successful policy load was not cached"))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&recovered, &cached));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
