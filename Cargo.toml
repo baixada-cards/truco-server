@@ -18,6 +18,6 @@ thiserror = "2.0"
 tokio = { version = "1.0", features = ["macros", "net", "rt-multi-thread", "sync"] }
 tower = { version = "0.5", features = ["util"] }
 truco-engine = { git = "https://github.com/baixada-cards/truco-engine", rev = "894d8e24759b3a1d60c359e0ff3a32e00e296da4" }
-truco-bot-core = { git = "https://github.com/baixada-cards/truco-bots", rev = "7856531db85ba29b6cfd29e91475294e4fd83b4a" }
-truco-bots = { git = "https://github.com/baixada-cards/truco-bots", rev = "7856531db85ba29b6cfd29e91475294e4fd83b4a" }
-truco-policy-bot = { git = "https://github.com/baixada-cards/truco-bots", rev = "7856531db85ba29b6cfd29e91475294e4fd83b4a" }
+truco-bot-core = { git = "https://github.com/baixada-cards/truco-bots", rev = "cea4c841f3d062d73fea946948cc8324997d1737" }
+truco-bots = { git = "https://github.com/baixada-cards/truco-bots", rev = "cea4c841f3d062d73fea946948cc8324997d1737" }
+truco-policy-bot = { git = "https://github.com/baixada-cards/truco-bots", rev = "cea4c841f3d062d73fea946948cc8324997d1737" }
