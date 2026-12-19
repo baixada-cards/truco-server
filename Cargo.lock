@@ -1179,7 +1179,7 @@ dependencies = [
 [[package]]
 name = "truco-bot-core"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-bots?rev=7856531db85ba29b6cfd29e91475294e4fd83b4a#7856531db85ba29b6cfd29e91475294e4fd83b4a"
+source = "git+https://github.com/baixada-cards/truco-bots?rev=cea4c841f3d062d73fea946948cc8324997d1737#cea4c841f3d062d73fea946948cc8324997d1737"
 dependencies = [
  "rand 0.8.7",
  "serde",
@@ -1192,7 +1192,7 @@ dependencies = [
 [[package]]
 name = "truco-bots"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-bots?rev=7856531db85ba29b6cfd29e91475294e4fd83b4a#7856531db85ba29b6cfd29e91475294e4fd83b4a"
+source = "git+https://github.com/baixada-cards/truco-bots?rev=cea4c841f3d062d73fea946948cc8324997d1737#cea4c841f3d062d73fea946948cc8324997d1737"
 dependencies = [
  "rand 0.8.7",
  "reqwest",
@@ -1221,7 +1221,7 @@ dependencies = [
 [[package]]
 name = "truco-policy-bot"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-bots?rev=7856531db85ba29b6cfd29e91475294e4fd83b4a#7856531db85ba29b6cfd29e91475294e4fd83b4a"
+source = "git+https://github.com/baixada-cards/truco-bots?rev=cea4c841f3d062d73fea946948cc8324997d1737#cea4c841f3d062d73fea946948cc8324997d1737"
 dependencies = [
  "rand 0.8.7",
  "rayon",
