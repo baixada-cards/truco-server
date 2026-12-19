@@ -1179,7 +1179,7 @@ dependencies = [
 [[package]]
 name = "truco-bot-core"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-bots?rev=9f2f005124cbe919fb6b04e15a770977dc48a8a8#9f2f005124cbe919fb6b04e15a770977dc48a8a8"
+source = "git+https://github.com/baixada-cards/truco-bots?rev=7856531db85ba29b6cfd29e91475294e4fd83b4a#7856531db85ba29b6cfd29e91475294e4fd83b4a"
 dependencies = [
  "rand 0.8.7",
  "serde",
@@ -1192,7 +1192,7 @@ dependencies = [
 [[package]]
 name = "truco-bots"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-bots?rev=9f2f005124cbe919fb6b04e15a770977dc48a8a8#9f2f005124cbe919fb6b04e15a770977dc48a8a8"
+source = "git+https://github.com/baixada-cards/truco-bots?rev=7856531db85ba29b6cfd29e91475294e4fd83b4a#7856531db85ba29b6cfd29e91475294e4fd83b4a"
 dependencies = [
  "rand 0.8.7",
  "reqwest",
@@ -1208,7 +1208,7 @@ dependencies = [
 [[package]]
 name = "truco-engine"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-engine?rev=5dc5f0f787b4b2bfa8959ffe0a554031010f6303#5dc5f0f787b4b2bfa8959ffe0a554031010f6303"
+source = "git+https://github.com/baixada-cards/truco-engine?rev=894d8e24759b3a1d60c359e0ff3a32e00e296da4#894d8e24759b3a1d60c359e0ff3a32e00e296da4"
 dependencies = [
  "rand 0.8.7",
  "rayon",
@@ -1221,7 +1221,7 @@ dependencies = [
 [[package]]
 name = "truco-policy-bot"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-bots?rev=9f2f005124cbe919fb6b04e15a770977dc48a8a8#9f2f005124cbe919fb6b04e15a770977dc48a8a8"
+source = "git+https://github.com/baixada-cards/truco-bots?rev=7856531db85ba29b6cfd29e91475294e4fd83b4a#7856531db85ba29b6cfd29e91475294e4fd83b4a"
 dependencies = [
  "rand 0.8.7",
  "rayon",
@@ -1236,7 +1236,7 @@ dependencies = [
 [[package]]
 name = "truco-policy-format"
 version = "0.1.0"
-source = "git+https://github.com/baixada-cards/truco-solver?rev=e78d0c82d49738005336f7e1f493340e2fae25b9#e78d0c82d49738005336f7e1f493340e2fae25b9"
+source = "git+https://github.com/baixada-cards/truco-solver?rev=e1768b699a63327ba244640838b4d244f92f23ff#e1768b699a63327ba244640838b4d244f92f23ff"
 dependencies = [
  "ahash",
  "memmap2",
