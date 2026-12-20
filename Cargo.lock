@@ -1252,7 +1252,9 @@ name = "truco-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "rand 0.8.7",
+ "ring",
  "serde",
  "serde_json",
  "smallvec",

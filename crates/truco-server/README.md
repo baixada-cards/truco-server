@@ -212,3 +212,22 @@ includes exact state/spec replacement, manual hand injection, bot action
 overrides, and private views for a non-human opponent. Outside production these
 routes default on for local tooling; set `TRUCO_ENABLE_DEV_ROUTES=false` to
 turn them off in a dev build.
+
+### Solution resume
+
+An owned, unfinished solver session snapshot includes an opaque `checkpoint`.
+The same anonymous subject can POST it as JSON to `/matches/:id/resume`.
+Live state always wins. Once idle memory expires, recovery uses the ordinary
+start lock, active limit and creation quota. It restores the dealt position,
+pending decisions and observed hand log without running the bot. Future
+unobserved random choices use fresh randomness. No provider keys or policy
+artifacts enter the save. Legacy resume without a checkpoint is unchanged.
+
+For recovery across replicas and restarts, supply the same dedicated
+`TRUCO_CHECKPOINT_KEY` (32 random bytes, unpadded base64url) via the runtime
+secret manager. Without it the key is process-local. Rotation invalidates
+old saves. The authenticated data binds each save to the owner, match and
+format. Keep checkpoints out of URLs and logs. The server retains no durable
+revocation list. After tombstones expire, an owner who separately retained
+an earlier valid checkpoint can restore that position. This is for private
+practice games, not authoritative competitive records.
