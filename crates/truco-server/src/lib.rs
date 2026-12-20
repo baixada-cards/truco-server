@@ -1,4 +1,5 @@
 pub mod bot_host;
+mod checkpoint;
 mod deal;
 pub mod notation;
 mod routes;

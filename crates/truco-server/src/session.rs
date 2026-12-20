@@ -269,6 +269,17 @@ pub(crate) async fn commit_start(
         &state.session_policy,
         now,
     )?;
+    // A restore reuses its original ID. Never overwrite a live session, a
+    // replacement, a completed game, or a more recent expired position.
+    if let Some(existing) = matches.get(id) {
+        if !existing.is_marked_expired()
+            || existing.owner_subject != hosted.owner_subject
+            || existing.state != hosted.state
+            || existing.replaced
+        {
+            return Err(ServiceError::MatchChanged);
+        }
+    }
     let owner = hosted.owner_subject.clone();
     hosted.request_id = permit.request_id;
     hosted.touch(now);
@@ -278,6 +289,7 @@ pub(crate) async fn commit_start(
             .get_mut(&predecessor.id)
             .expect("predecessor checked under map lock");
         if previous.is_active() {
+            previous.replaced = true;
             previous.expire(now);
         }
     }

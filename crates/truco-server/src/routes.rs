@@ -148,6 +148,8 @@ pub struct MatchMetadataResponse {
 /// Views of the same committed match state, suitable for a single session load.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchSessionSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
     pub metadata: MatchMetadataResponse,
     pub state: MatchState,
     pub public_view: MatchSnapshot,
@@ -161,7 +163,10 @@ fn wants_session_snapshot(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value == "true")
 }
 
-fn match_session_snapshot(hosted: &HostedMatch) -> Result<MatchSessionSnapshot, ServiceError> {
+fn match_session_snapshot(
+    id: &str,
+    hosted: &HostedMatch,
+) -> Result<MatchSessionSnapshot, ServiceError> {
     let game = ApiMatch::from_state(hosted.state.clone())?;
     let mut metadata = hosted.metadata();
     let public_view = game.public_view();
@@ -179,6 +184,7 @@ fn match_session_snapshot(hosted: &HostedMatch) -> Result<MatchSessionSnapshot, 
         Err(error) => return Err(error.into()),
     };
     Ok(MatchSessionSnapshot {
+        checkpoint: crate::checkpoint::seal(id, hosted)?,
         state: hosted.state.clone(),
         public_view,
         player_view: game.player_view(metadata.human_player)?,
@@ -188,12 +194,13 @@ fn match_session_snapshot(hosted: &HostedMatch) -> Result<MatchSessionSnapshot, 
 }
 
 fn session_or_legacy<T: Serialize>(
+    id: &str,
     headers: &HeaderMap,
     hosted: &HostedMatch,
     legacy: impl FnOnce() -> Result<T, ServiceError>,
 ) -> Result<Response, ServiceError> {
     if wants_session_snapshot(headers) {
-        Ok(Json(match_session_snapshot(hosted)?).into_response())
+        Ok(Json(match_session_snapshot(id, hosted)?).into_response())
     } else {
         Ok(Json(legacy()?).into_response())
     }
@@ -444,6 +451,7 @@ fn require_dev_routes_enabled(state: &AppState) -> Result<(), ServiceError> {
 }
 
 pub fn app(state: AppState) -> Router {
+    crate::checkpoint::initialize();
     Router::new()
         .route("/health", get(health))
         .route("/matches", post(create_match))
@@ -663,16 +671,31 @@ async fn get_match_session(
 ) -> Result<Json<MatchSessionSnapshot>, ServiceError> {
     let hosted =
         load_authorized_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
-    Ok(Json(match_session_snapshot(&hosted)?))
+    Ok(Json(match_session_snapshot(&id, &hosted)?))
+}
+
+#[derive(Deserialize)]
+struct ResumeRequest {
+    checkpoint: Option<String>,
 }
 
 async fn resume_match(
     Path(id): Path<String>,
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: Option<Json<ResumeRequest>>,
 ) -> Result<Response, ServiceError> {
-    let hosted = resume_hosted_match(&state, &id, owner_subject_from_headers(&headers)).await?;
-    session_or_legacy(&headers, &hosted, || {
+    let owner = owner_subject_from_headers(&headers);
+    let hosted = match resume_hosted_match(&state, &id, owner).await {
+        Err(error @ (ServiceError::MatchExpired | ServiceError::MatchNotFound)) => {
+            let Some((owner, token)) = owner.zip(body.and_then(|Json(req)| req.checkpoint)) else {
+                return Err(error);
+            };
+            crate::checkpoint::restore(&state, &id, owner, &token).await?
+        }
+        result => result?,
+    };
+    session_or_legacy(&id, &headers, &hosted, || {
         public_view_from_state(hosted.state.clone())
     })
 }
@@ -791,7 +814,7 @@ async fn start_hand_random_stateful(
         },
     )
     .await?;
-    let response = session_or_legacy(&headers, &hosted, || state_mutation_response(&hosted))?;
+    let response = session_or_legacy(&id, &headers, &hosted, || state_mutation_response(&hosted))?;
     save_hosted_match(&state, &id, hosted).await?;
     Ok(response)
 }
@@ -804,7 +827,7 @@ async fn advance_bot_turns_stateful(
     let (mut hosted, _mutation_guard) =
         load_hosted_match_for_mutation(&state, &id, owner_subject_from_headers(&headers)).await?;
     auto_advance_bot_turns(&mut hosted).await?;
-    let response = session_or_legacy(&headers, &hosted, || state_mutation_response(&hosted))?;
+    let response = session_or_legacy(&id, &headers, &hosted, || state_mutation_response(&hosted))?;
     save_hosted_match(&state, &id, hosted).await?;
     Ok(response)
 }
@@ -856,7 +879,7 @@ async fn apply_action_stateful(
     let applied = Instant::now();
     auto_advance_bot_turns(&mut hosted).await?;
     let advanced = Instant::now();
-    let mut response = session_or_legacy(&headers, &hosted, || {
+    let mut response = session_or_legacy(&id, &headers, &hosted, || {
         result.snapshot = public_view_from_state(hosted.state.clone())?;
         Ok(StatelessActionResponse {
             state: hosted.state.clone(),

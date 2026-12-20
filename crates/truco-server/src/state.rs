@@ -203,6 +203,7 @@ fn nonzero_u64_from_env(name: &str, default: u64) -> Option<u64> {
 pub(crate) struct HostedMatch {
     pub(crate) mutation_lock: Arc<Mutex<()>>,
     pub(crate) revision: u64,
+    pub(crate) replaced: bool,
     pub(crate) request_id: Option<String>,
     pub(crate) villain_sampling: Option<truco_policy_bot::seed::VillainSampling>,
     pub(crate) state: MatchState,
@@ -234,6 +235,7 @@ impl HostedMatch {
         Self {
             mutation_lock: Arc::new(Mutex::new(())),
             revision: 0,
+            replaced: false,
             request_id: None,
             villain_sampling: None,
             state,
@@ -273,6 +275,7 @@ impl HostedMatch {
         Ok(Self {
             mutation_lock: Arc::new(Mutex::new(())),
             revision: 0,
+            replaced: false,
             request_id: None,
             villain_sampling: None,
             state,
