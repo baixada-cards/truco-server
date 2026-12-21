@@ -203,6 +203,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_snapshot_exposes_the_raiser_to_both_views() {
+        let app = app(AppState::with_dev_routes_enabled(true));
+        let mut request = start_request("player", "one");
+        request["human_player"] = json!(1);
+        request["starting_dealer"] = json!(0);
+        let (status, created) =
+            json_request(app.clone(), Method::POST, "/bot-matches", request).await;
+        assert_eq!(status, StatusCode::OK);
+        let id = created["match_id"].as_str().unwrap();
+        let (status, _) = session_snapshot_request(
+            app.clone(),
+            Method::PUT,
+            &format!("/matches/{id}/bot-override"),
+            Some("player"),
+            Some(json!({"action":{"type":"accept_raise"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, raised) = session_snapshot_request(
+            app.clone(),
+            Method::POST,
+            &format!("/matches/{id}/actions"),
+            Some("player"),
+            Some(json!({"type":"raise","to":3})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_session_snapshot_coherent(&raised);
+        assert_eq!(raised["public_view"]["hand"]["hand_value"], 3);
+        assert!(raised["public_view"]["hand"]["pending_raise"].is_null());
+        assert_eq!(raised["public_view"]["hand"]["last_raised_by"], 1);
+        assert_eq!(
+            raised["player_view"]["hand"]["public_state"]["last_raised_by"],
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn combined_session_load_and_opt_in_mutations_return_human_view() {
         let state = AppState::with_session_policy(SessionPolicy::for_tests(None, None, None, None));
         let app = app(state);
@@ -233,6 +271,12 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_session_snapshot_coherent(&started);
+        for hand in [
+            &started["public_view"]["hand"],
+            &started["player_view"]["hand"]["public_state"],
+        ] {
+            assert_eq!(hand.get("last_raised_by"), Some(&Value::Null));
+        }
         assert_eq!(started["player_view"]["player"], 1);
         assert_eq!(started["public_view"]["current_player"], 1);
         let (status, refreshed) =
