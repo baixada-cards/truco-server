@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 ring = "=0.17.14"
 smallvec = { version = "1.11", features = ["serde"] }
 axum.workspace = true
