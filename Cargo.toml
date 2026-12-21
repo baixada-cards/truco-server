@@ -17,7 +17,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.0", features = ["macros", "net", "rt-multi-thread", "sync"] }
 tower = { version = "0.5", features = ["util"] }
-truco-engine = { git = "https://github.com/baixada-cards/truco-engine", rev = "894d8e24759b3a1d60c359e0ff3a32e00e296da4" }
-truco-bot-core = { git = "https://github.com/baixada-cards/truco-bots", rev = "cea4c841f3d062d73fea946948cc8324997d1737" }
-truco-bots = { git = "https://github.com/baixada-cards/truco-bots", rev = "cea4c841f3d062d73fea946948cc8324997d1737" }
-truco-policy-bot = { git = "https://github.com/baixada-cards/truco-bots", rev = "cea4c841f3d062d73fea946948cc8324997d1737" }
+truco-engine = { git = "https://github.com/baixada-cards/truco-engine", rev = "648bee2e25b6e02c1638ced890fe7a74af28cd78" }
+truco-bot-core = { git = "https://github.com/baixada-cards/truco-bots", rev = "4662682eddafa46e5b6849946f47a1827d5dedb9" }
+truco-bots = { git = "https://github.com/baixada-cards/truco-bots", rev = "4662682eddafa46e5b6849946f47a1827d5dedb9" }
+truco-policy-bot = { git = "https://github.com/baixada-cards/truco-bots", rev = "4662682eddafa46e5b6849946f47a1827d5dedb9" }
