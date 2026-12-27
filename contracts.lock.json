@@ -7,7 +7,7 @@
   },
   "bots": {
     "repository": "https://github.com/baixada-cards/truco-bots",
-    "revision": "4662682eddafa46e5b6849946f47a1827d5dedb9",
+    "revision": "35ae24e0884c91f5f99c29e7eff5d482c12ec191",
     "packages": ["truco-bot-core", "truco-bots", "truco-policy-bot"]
   }
 }
